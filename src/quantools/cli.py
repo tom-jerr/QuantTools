@@ -26,7 +26,8 @@ from quantools.diagnostics.policy import (
 )
 from quantools.diagnostics.sensitivity import DiagnosticReport, _run_unit_forward, run_sensitivity_diagnosis
 from quantools.diagnostics.visualizer import render_diagnostic_charts
-from quantools.distributed import ActivationCache, LayerStreamingEngine, init_dist_context
+from quantools.distributed import ActivationCache, LayerStreamingEngine, init_dist_context, partition_layers
+from quantools.distributed.engine import _recv_tensor_dict, _send_tensor_dict
 from quantools.export import (
     ShardExporter,
     check_hotswap_compatibility,
@@ -396,15 +397,16 @@ def _present_unit_refs(unit: LayerUnit, weights: dict[str, torch.Tensor]) -> lis
     return refs
 
 
-def _unit_has_any_ignored_ref(unit: LayerUnit, recipe: Recipe) -> bool:
+def _preserve_source_refs(unit: LayerUnit, recipe: Recipe) -> list[TensorRef]:
     all_refs = list(unit.tensor_refs.values())
     for exp_refs in unit.moe_experts.values():
         all_refs.extend(exp_refs.values())
+    out: list[TensorRef] = []
     for ref in all_refs:
-        stem = _weight_stem(ref.key)
-        if resolve_unit_config(recipe, unit.name, stem).scheme.ignore:
-            return True
-    return False
+        cfg = resolve_unit_config(recipe, unit.name, _weight_stem(ref.key))
+        if cfg.scheme.ignore and cfg.ignore_mode == "preserve_source":
+            out.append(ref)
+    return out
 
 
 def _merge_unit_results(unit: LayerUnit, parts: list[QuantizedUnitResult]) -> QuantizedUnitResult:
@@ -765,12 +767,20 @@ def _run_quantize_pipeline(
     output_dir = Path(recipe.output_dir)
     is_partial = layers is not None
 
-    if is_partial and dist_ctx.rank == 0:
-        check_hotswap_compatibility(output_dir / "quantools_manifest.json", recipe)
-    if is_partial and dist_ctx.is_distributed and dist_ctx.world_size > 1:
-        dist.barrier()
-        if dist_ctx.rank != 0:
-            check_hotswap_compatibility(output_dir / "quantools_manifest.json", recipe)
+    if is_partial:
+        err_box: list[tuple[str, str] | None] = [None]
+        if dist_ctx.rank == 0:
+            try:
+                check_hotswap_compatibility(output_dir / "quantools_manifest.json", recipe)
+            except (ValueError, FileNotFoundError) as exc:
+                err_box[0] = (type(exc).__name__, str(exc))
+        if dist_ctx.is_distributed and dist_ctx.world_size > 1:
+            dist.broadcast_object_list(err_box, src=0)
+        if err_box[0] is not None:
+            exc_name, exc_msg = err_box[0]
+            if exc_name == "FileNotFoundError":
+                raise FileNotFoundError(exc_msg)
+            raise ValueError(exc_msg)
 
     cache_dir = recipe_dir / ".act_cache"
     topo, loader, transport, cache, profiler, engine = _build_engine(model_dir, recipe, dist_ctx, cache_dir)
@@ -791,12 +801,34 @@ def _run_quantize_pipeline(
         _populate_missing_cache(engine, loader, recipe, calib_tokens, selected_units, tied_cache)
 
     is_pp_dist = engine.forward_mode == "pp" and dist_ctx.is_distributed and dist_ctx.world_size > 1
+    pp_raw_by_unit: dict[str, dict[str, torch.Tensor]] = {}
+    pp_local_outputs: dict[str, dict[str, torch.Tensor]] = {}
+    if is_pp_dist and transport.mode == "rank0_scatter_gather":
+        all_names = [u.name for u in topo.units]
+        for other_r in range(1, dist_ctx.world_size):
+            stage_names = set(partition_layers(all_names, dist_ctx.world_size, other_r))
+            for u in topo.units:
+                if u.name not in stage_names or (selected_units is not None and u.name not in selected_units):
+                    continue
+                ps_refs = _preserve_source_refs(u, recipe)
+                if not ps_refs:
+                    continue
+                if dist_ctx.rank == 0:
+                    assert loader is not None
+                    with profiler.record(u.name, "io_decode"):
+                        raw_u = loader.load_raw_tensors(ps_refs)
+                    with profiler.record(u.name, "comm"):
+                        _send_tensor_dict(raw_u, dst=other_r, device=dist_ctx.device)
+                elif dist_ctx.rank == other_r:
+                    with profiler.record(u.name, "comm"):
+                        recvd = _recv_tensor_dict(src=0, device=dist_ctx.device)
+                    pp_raw_by_unit[u.name] = {k: v.detach().cpu() for k, v in recvd.items()}
 
     def _quant_unit_fn(
         unit: LayerUnit,
         weights: dict[str, torch.Tensor],
         batch: ActivationBatch,
-    ) -> tuple[ActivationBatch, tuple[dict[str, torch.Tensor], dict[str, Any]] | None]:
+    ) -> tuple[ActivationBatch, dict[str, Any] | None]:
         if unit.kind == "embed":
             for k, v in weights.items():
                 if k.endswith(".weight"):
@@ -837,15 +869,16 @@ def _run_quantize_pipeline(
         unit_cfg_map = _build_unit_cfg_map(recipe, unit, list(work_weights.keys()))
         primary_cfg = unit_cfg_map[unit.name]
 
-        # Fetch raw (un-decoded) tensors when any module is ignored so packer preserves FP8/FP4 or upcasts cleanly.
+        # Fetch raw (un-decoded) tensors only for preserve_source ignored modules; upcast_bf16 keeps accurate LazyShardLoader decode.
         raw_weights: dict[str, torch.Tensor] | None = None
-        if _unit_has_any_ignored_ref(unit, recipe):
+        ps_refs = _preserve_source_refs(unit, recipe)
+        if ps_refs:
             if is_pp_dist:
-                if loader is not None:
+                if transport.mode == "rank0_scatter_gather" and dist_ctx.rank != 0:
+                    raw_weights = pp_raw_by_unit.pop(unit.name, None)
+                elif loader is not None:
                     with profiler.record(unit.name, "io_decode"):
-                        raw_weights = loader.load_unit_tensors(
-                            unit, expert_ids=None, decode=False, device=dist_ctx.device
-                        )
+                        raw_weights = loader.load_raw_tensors(ps_refs)
             else:
                 assigned = engine._assigned_experts_for(unit, split_experts=True)
                 with profiler.record(unit.name, "io_decode"):
@@ -868,7 +901,7 @@ def _run_quantize_pipeline(
             for ref in _present_unit_refs(unit, weights):
                 stem = _weight_stem(ref.key)
                 mcfg = unit_cfg_map.get(stem)
-                if mcfg is None or not mcfg.scheme.ignore:
+                if mcfg is None or not mcfg.scheme.ignore or mcfg.ignore_mode != "preserve_source":
                     continue
                 has_rot = (recipe.stage0_transform is not None) or (mcfg.transform is not None)
                 if ref.source_format in _PLAIN_FLOAT_FORMATS and has_rot:
@@ -884,8 +917,13 @@ def _run_quantize_pipeline(
         with profiler.record(unit.name, "export"):
             formatted_tensors, formatted_meta = format_unit_tensors(q_res)
             if is_pp_dist:
-                cpu_tensors = {k: v.detach().cpu().contiguous() for k, v in formatted_tensors.items()}
-                return out_batch, (cpu_tensors, formatted_meta)
+                if dist_ctx.rank == 0 and exporter is not None:
+                    exporter.write_unit_shard(unit.name, formatted_tensors, formatted_meta)
+                else:
+                    pp_local_outputs[unit.name] = {
+                        k: v.detach().cpu().contiguous() for k, v in formatted_tensors.items()
+                    }
+                return out_batch, formatted_meta
             if dist_ctx.is_distributed and dist_ctx.world_size > 1:
                 gathered = _gather_formatted_unit_to_rank0(dist_ctx, formatted_tensors, formatted_meta)
                 if gathered is not None and exporter is not None:
@@ -906,13 +944,23 @@ def _run_quantize_pipeline(
         prefetch=True,
     )
 
-    if is_pp_dist and dist_ctx.rank == 0 and exporter is not None:
-        for unit in topo.units:
-            item = pp_results.get(unit.name)
-            if item is not None:
-                u_tensors, u_meta = item
-                with profiler.record(unit.name, "export"):
-                    exporter.write_unit_shard(unit.name, u_tensors, u_meta)
+    if is_pp_dist:
+        all_names = [u.name for u in topo.units]
+        for other_r in range(1, dist_ctx.world_size):
+            stage_names = set(partition_layers(all_names, dist_ctx.world_size, other_r))
+            for unit in topo.units:
+                if unit.name not in stage_names or (selected_units is not None and unit.name not in selected_units):
+                    continue
+                if dist_ctx.rank == other_r:
+                    local_t = pp_local_outputs.pop(unit.name, {})
+                    with profiler.record(unit.name, "comm"):
+                        _send_tensor_dict(local_t, dst=0, device=dist_ctx.device)
+                elif dist_ctx.rank == 0 and exporter is not None:
+                    with profiler.record(unit.name, "comm"):
+                        u_tensors = _recv_tensor_dict(src=other_r, device=dist_ctx.device)
+                    u_meta = pp_results.get(unit.name) or {}
+                    with profiler.record(unit.name, "export"):
+                        exporter.write_unit_shard(unit.name, u_tensors, u_meta)
 
     report_box: list[ValidationReport | None] = [None]
     if dist_ctx.rank == 0 and exporter is not None:

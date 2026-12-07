@@ -302,12 +302,22 @@ def test_cli_block_fp8_and_native_fp4_inputs_with_run_auto(
     assert validate_checkpoint(fp4_out).ok is True
     assert (fp4_run_dir / "profiler.json").is_file() or (fp4_out / "profiler.json").is_file()
 
+    from quantools.io.decoder import DecoderRegistry
+    from quantools.io.loader import LazyShardLoader
+    from quantools.topology.adapter import parse_topology
+
+    topo_fp4 = parse_topology(tiny_moe_fp4_dir)
+    ref_loader = LazyShardLoader(tiny_moe_fp4_dir, topo_fp4, DecoderRegistry())
+    ref_q_w = ref_loader.load_unit_tensors(topo_fp4.units[1], decode=True)["model.layers.0.self_attn.q_proj.weight"]
+
     fp4_index = json.loads((fp4_out / "model.safetensors.index.json").read_text(encoding="utf-8"))
     assert "model.layers.4.eh_proj.weight" in fp4_index["weight_map"]
     out_fp4_l0 = fp4_out / fp4_index["weight_map"]["model.layers.0.self_attn.q_proj.weight"]
     with safe_open(out_fp4_l0, framework="pt", device="cpu") as f_fp4_l0:
-        assert f_fp4_l0.get_tensor("model.layers.0.self_attn.q_proj.weight").dtype == torch.bfloat16
+        exported_q_w = f_fp4_l0.get_tensor("model.layers.0.self_attn.q_proj.weight")
+        assert exported_q_w.dtype == torch.bfloat16
         assert "model.layers.0.self_attn.q_proj.weight_scale" not in f_fp4_l0.keys()
+        assert torch.allclose(exported_q_w.float(), ref_q_w.float(), atol=1e-4, rtol=1e-4)
 
 
 def test_cli_run_auto_with_eval_cmd_closed_loop_and_error_handling(
@@ -573,3 +583,159 @@ def test_cli_distributed_2rank_rank0_scatter_gather_run_auto(
     assert (run_dir / "recipe.yaml").is_file()
     assert (run_dir / "metrics.json").is_file()
     assert (out_dir / "profiler.json").is_file()
+
+
+def _dist_hotswap_r1_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    bad_recipe_str: str,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        import quantools.cli as cli_mod
+        from quantools.distributed import init_dist_context
+
+        if rank != 0:
+            def _forbid_local_manifest(*args: object, **kwargs: object) -> None:
+                raise AssertionError("Non-rank-0 must not read manifest from local disk")
+
+            cli_mod.check_hotswap_compatibility = _forbid_local_manifest  # type: ignore[assignment]
+
+        bad_recipe_path = Path(bad_recipe_str)
+        recipe = load_recipe(bad_recipe_path)
+        dist_ctx = init_dist_context(backend="gloo")
+        with pytest.raises(ValueError, match="Stage-0|R1"):
+            cli_mod._run_quantize_pipeline(recipe, bad_recipe_path.parent, dist_ctx, layers=["model.layers.1"])
+
+        rc = cli_mod.main(["quantize", "--recipe", str(bad_recipe_path), "--layers", "model.layers.1"])
+        assert rc == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cli_distributed_2rank_hotswap_rejects_stage0_r1_without_hang(
+    tiny_moe_bf16_dir: Path,
+    tmp_path: Path,
+) -> None:
+    from quantools.cli import main
+
+    run_dir = tmp_path / "r1_dist_run"
+    cfg_path = tmp_path / "r1_dist_cfg.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "base_scheme: w4a8_kv8_head",
+                "storage: rank0_scatter_gather",
+                "calib_data: synthetic",
+                "top_k_e2e: 2",
+                f"output_dir: {run_dir / 'output'}",
+                "stage0_transform:",
+                "  type: rotation",
+                "  method: hadamard",
+                "  scope: stage0_global",
+                "  block_size: 32",
+                "  seed: 7",
+                "  mode: offline_only",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert main(["run", "--auto", "--model", str(tiny_moe_bf16_dir), "--config", str(cfg_path)]) == 0
+
+    recipe = load_recipe(run_dir / "recipe.yaml")
+    bad_r1_recipe = recipe.model_copy(
+        update={
+            "stage0_transform": TransformConfig(
+                method="hadamard", scope="stage0_global", block_size=32, seed=99, mode="offline_only"
+            )
+        }
+    )
+    bad_recipe_path = run_dir / "bad_r1_recipe.yaml"
+    save_recipe(bad_r1_recipe, bad_recipe_path)
+
+    port = _find_free_port()
+    mp.spawn(
+        _dist_hotswap_r1_worker,
+        args=(2, port, str(bad_recipe_path)),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _dist_pp_fp8_worker(rank: int, world_size: int, port: int, recipe_path_str: str) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        from quantools.cli import main
+
+        rc = main(["quantize", "--recipe", recipe_path_str])
+        assert rc == 0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cli_distributed_2rank_pp_rank0_scatter_gather_preserves_fp8_on_rank1(
+    tiny_moe_fp8_dir: Path,
+    tmp_path: Path,
+) -> None:
+    from quantools.schema.recipe import OverrideRule, QuantScheme, Recipe
+
+    out_dir = tmp_path / "pp_fp8_out"
+    recipe_path = tmp_path / "pp_fp8_recipe.yaml"
+    recipe = Recipe(
+        model_path=str(tiny_moe_fp8_dir),
+        output_dir=str(out_dir),
+        storage="rank0_scatter_gather",
+        forward_mode="pp",
+        passthrough_mtp="copy",
+        ignore_mode="preserve_source",
+        defaults=QuantScheme(w_bits=4, w_type="int", w_symmetric=True, w_strategy="group", group_size=128),
+        overrides=[
+            OverrideRule(pattern="*embed_tokens*", scheme=QuantScheme(ignore=True)),
+            # model.layers.3 sits on stage 1 (rank 1) under 2-rank partition_layers over 7 units.
+            OverrideRule(
+                pattern="model.layers.3.self_attn.q_proj",
+                scheme=QuantScheme(ignore=True),
+                ignore_mode="preserve_source",
+            ),
+        ],
+    )
+    save_recipe(recipe, recipe_path)
+
+    port = _find_free_port()
+    mp.spawn(
+        _dist_pp_fp8_worker,
+        args=(2, port, str(recipe_path)),
+        nprocs=2,
+        join=True,
+    )
+
+    assert validate_checkpoint(out_dir).ok is True
+    out_index = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    src_index = json.loads((tiny_moe_fp8_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+
+    q_key = "model.layers.3.self_attn.q_proj.weight"
+    s_key = "model.layers.3.self_attn.q_proj.weight_scale_inv"
+    assert s_key in out_index["weight_map"]
+    with safe_open(out_dir / out_index["weight_map"][q_key], framework="pt", device="cpu") as f_out, safe_open(
+        tiny_moe_fp8_dir / src_index["weight_map"][q_key], framework="pt", device="cpu"
+    ) as f_src:
+        out_q = f_out.get_tensor(q_key)
+        src_q = f_src.get_tensor(q_key)
+        assert out_q.dtype == torch.float8_e4m3fn
+        assert torch.equal(out_q.view(torch.uint8), src_q.view(torch.uint8))
+        assert s_key in f_out.keys()
+        assert torch.equal(f_out.get_tensor(s_key), f_src.get_tensor(s_key))
