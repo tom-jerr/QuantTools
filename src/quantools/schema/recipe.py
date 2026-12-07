@@ -64,6 +64,7 @@ class EvalGateConfig(BaseModel):
     max_drop: float = 0.015
     metrics: list[str] = Field(default_factory=list)
     top_n_patch: int = 4
+    max_fallback_rounds: int = 3
 
 
 class ResolvedModuleConfig(BaseModel):

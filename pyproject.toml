@@ -22,6 +22,9 @@ llmcompressor = ["llmcompressor"]
 autoround = ["auto-round"]
 dev = ["pytest"]
 
+[project.scripts]
+quantools = "quantools.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
