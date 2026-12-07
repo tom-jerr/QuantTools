@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantools"
+version = "0.1.0"
+description = "Multi-node heterogeneous quantization toolchain for large MoE & dense LLMs"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "safetensors",
+    "pydantic>=2.0",
+    "pyyaml",
+    "numpy",
+    "matplotlib",
+    "plotly",
+]
+
+[project.optional-dependencies]
+llmcompressor = ["llmcompressor"]
+autoround = ["auto-round"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
