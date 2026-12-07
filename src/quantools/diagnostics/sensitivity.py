@@ -26,7 +26,7 @@ from quantools.distributed.engine import LayerStreamingEngine
 from quantools.io.loader import LazyShardLoader
 from quantools.schema.recipe import KVCacheConfig, QuantScheme, Recipe, ResolvedModuleConfig, resolve_unit_config
 from quantools.schema.types import ActivationBatch, LayerUnit, UnitMetrics
-from quantools.transforms.rotation import apply_block_hadamard
+from quantools.transforms.rotation import apply_block_hadamard, apply_unit_rotation
 
 _CANONICAL_COMPONENTS: tuple[str, ...] = (
     "q_proj",
@@ -98,15 +98,16 @@ def _find_key_ending(weights: dict[str, torch.Tensor], suffixes: tuple[str, ...]
     return None
 
 
-def _apply_online_input_rotation(
+def _apply_online_transforms(
     x: torch.Tensor,
-    mod_name: str,
+    targets: set[str],
+    location: str,
     weights: dict[str, torch.Tensor],
     online_transforms: list[dict[str, Any]],
 ) -> torch.Tensor:
     out = x
     for tr in online_transforms:
-        if tr.get("target") != mod_name or tr.get("location") != "input":
+        if tr.get("target") not in targets or tr.get("location") != location:
             continue
         ttype = tr.get("type")
         if ttype == "hadamard":
@@ -120,8 +121,18 @@ def _apply_online_input_rotation(
             w_key = tr.get("weight_key")
             if w_key and w_key in weights:
                 r_mat = weights[w_key].to(device=out.device, dtype=torch.float32)
+                if tr.get("inverse", False):
+                    r_mat = r_mat.T
                 out = out.to(torch.float32) @ r_mat
     return out
+
+
+def _has_online_transform(
+    targets: set[str],
+    location: str,
+    online_transforms: list[dict[str, Any]],
+) -> bool:
+    return any(tr.get("target") in targets and tr.get("location") == location for tr in online_transforms)
 
 
 def _linear_op(
@@ -131,28 +142,38 @@ def _linear_op(
     *,
     scheme: QuantScheme | None = None,
     online_transforms: list[dict[str, Any]] | None = None,
-    mod_name: str | None = None,
+    target_aliases: set[str] | None = None,
     weights_ctx: dict[str, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run FP or fake-quantized linear projection, returning (output_f32, quantized_weight_f32)."""
+    apply_unfused_weight_rot: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run FP or fake-quantized linear projection, returning (y_out, w_q, x_rot_pre_q, w_rot_pre_q)."""
     x_eff = x.to(torch.float32)
     w_eff = w.to(device=x_eff.device, dtype=torch.float32)
+    x_rot = x_eff
+    w_rot = w_eff
 
     if scheme is not None and not scheme.ignore:
-        if online_transforms and mod_name and weights_ctx is not None:
-            x_eff = _apply_online_input_rotation(x_eff, mod_name, weights_ctx, online_transforms)
+        if online_transforms and target_aliases and weights_ctx is not None:
+            x_eff = _apply_online_transforms(x_eff, target_aliases, "input", weights_ctx, online_transforms)
+            x_rot = x_eff
+            if apply_unfused_weight_rot:
+                w_eff = _apply_online_transforms(w_eff, target_aliases, "input", weights_ctx, online_transforms)
+                w_rot = w_eff
         if scheme.a_bits is not None:
             x_eff = fake_quantize_tensor(x_eff, scheme, is_activation=True).to(torch.float32)
         w_eff = fake_quantize_tensor(w_eff, scheme, is_activation=False).to(torch.float32)
 
     if x_eff.numel() == 0:
         out_shape = (*x_eff.shape[:-1], int(w_eff.shape[0]))
-        return torch.empty(out_shape, device=x_eff.device, dtype=torch.float32), w_eff
+        y = torch.empty(out_shape, device=x_eff.device, dtype=torch.float32)
+    else:
+        y = x_eff @ w_eff.T
+        if bias is not None:
+            y = y + bias.to(device=y.device, dtype=torch.float32)
 
-    y = x_eff @ w_eff.T
-    if bias is not None:
-        y = y + bias.to(device=y.device, dtype=torch.float32)
-    return y, w_eff
+    if scheme is not None and not scheme.ignore and online_transforms and target_aliases and weights_ctx is not None:
+        y = _apply_online_transforms(y, target_aliases, "output", weights_ctx, online_transforms)
+    return y, w_eff, x_rot, w_rot
 
 
 def _fake_quant_kv_tensor(
@@ -220,11 +241,14 @@ def _fake_quant_kv_tensor(
 
     # 2D block strategy [block_t, block_d]
     bt, bd = kv_cfg.block_shape or [16, min(32, head_dim)]
+    if bt <= 0 or bd <= 0:
+        raise ValueError(f"KV block_shape must be positive, got {[bt, bd]}")
     n_tok = t_3d.shape[0]
     pad_t = (-n_tok) % bt
-    padded = F.pad(t_3d, (0, 0, 0, 0, 0, pad_t)) if pad_t > 0 else t_3d
+    pad_d = (-head_dim) % bd
+    padded = F.pad(t_3d, (0, pad_d, 0, 0, 0, pad_t)) if (pad_t > 0 or pad_d > 0) else t_3d
     nt_blk = padded.shape[0] // bt
-    nd_blk = head_dim // bd
+    nd_blk = padded.shape[2] // bd
     blk = padded.reshape(nt_blk, bt, num_kv_heads, nd_blk, bd).permute(0, 2, 3, 1, 4).reshape(-1, bt * bd)
     _, _, _, deq_b = quantize_tensor_with_params(
         blk,
@@ -234,8 +258,12 @@ def _fake_quant_kv_tensor(
         symmetric=kv_cfg.symmetric,
         strategy="channel",
     )
-    restored = deq_b.reshape(nt_blk, num_kv_heads, nd_blk, bt, bd).permute(0, 3, 1, 2, 4).reshape(-1, num_kv_heads, head_dim)
-    return restored[:n_tok].reshape(orig_shape)
+    restored = (
+        deq_b.reshape(nt_blk, num_kv_heads, nd_blk, bt, bd)
+        .permute(0, 3, 1, 2, 4)
+        .reshape(-1, num_kv_heads, nd_blk * bd)
+    )
+    return restored[:n_tok, :, :head_dim].reshape(orig_shape)
 
 
 def _attention_sdpa(
@@ -343,13 +371,33 @@ def _run_unit_forward(
     if unit.kind == "lm_head" and not work_weights and tied_embed_weight is not None and unit.tied_to:
         work_weights[unit.tied_to] = tied_embed_weight
 
+    s0_online: list[dict[str, Any]] = []
+    if recipe.stage0_transform is not None:
+        s0_calib = x_in if x_in.is_floating_point() else None
+        if unit.kind == "lm_head" and unit.tied_to is not None and recipe.stage0_transform.mode != "online_only":
+            if unit.tied_to in work_weights:
+                emb_dummy = LayerUnit(index=0, name="model.embed_tokens", kind="embed")
+                emb_s0 = apply_unit_rotation(
+                    emb_dummy, {unit.tied_to: work_weights[unit.tied_to]}, None, recipe.stage0_transform, head_dim=head_dim
+                )
+                work_weights[unit.tied_to] = emb_s0.weights[unit.tied_to]
+        else:
+            s0_res = apply_unit_rotation(unit, work_weights, s0_calib, recipe.stage0_transform, head_dim=head_dim)
+            work_weights = s0_res.weights
+            s0_online = s0_res.online_transforms
+
     primary_cfg, fp_schemes = _resolve_unit_schemes(recipe, unit, work_weights)
-    online_transforms: list[dict[str, Any]] = []
+    online_transforms: list[dict[str, Any]] = list(s0_online)
+    fused_records: list[dict[str, Any]] = []
     q_weights = work_weights
     if (collect_metrics or run_quantized) and primary_cfg.transform is not None:
-        q_weights, online_transforms, _ = maybe_apply_unit_rotation(
+        q_weights, local_online, fused_records = maybe_apply_unit_rotation(
             unit, work_weights, batch, primary_cfg.transform, head_dim=head_dim
         )
+        online_transforms.extend(local_online)
+
+    fused_input_targets = {str(r.get("target")) for r in fused_records if r.get("location") == "input"}
+    fused_output_targets = {str(r.get("target")) for r in fused_records if r.get("location") == "output"}
 
     def _scheme_for(key: str) -> QuantScheme | None:
         if not (collect_metrics or run_quantized):
@@ -370,43 +418,49 @@ def _run_unit_forward(
         x_q_in: torch.Tensor,
         *,
         compute_q: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         w_fp = work_weights[key]
         b_key = f"{key[:-len('.weight')]}.bias"
         bias = work_weights.get(b_key)
-        y_fp, _ = _linear_op(x_fp_in, w_fp, bias)
+        y_fp, _, _, _ = _linear_op(x_fp_in, w_fp, bias)
         if not compute_q:
-            return y_fp, y_fp
+            return y_fp, y_fp, y_fp
 
         w_rot = q_weights.get(key, w_fp)
         b_rot = q_weights.get(b_key, bias)
         mod_name = key[: -len(".weight")]
+        aliases = {mod_name, unit.name, "lm_head"} if unit.kind == "lm_head" else {mod_name}
+        unfused_tied_rot = unit.tied_to is not None and key not in fused_input_targets
         sc = _scheme_for(key)
-        y_q, w_q = _linear_op(
+        y_q, w_q, x_mu_src, w_mu_src = _linear_op(
             x_q_in,
             w_rot,
             b_rot,
             scheme=sc,
             online_transforms=online_transforms,
-            mod_name=mod_name,
+            target_aliases=aliases,
             weights_ctx=q_weights,
+            apply_unfused_weight_rot=unfused_tied_rot,
         )
+
+        # Compute FP reference in the same output basis if an output rotation (e.g. R2) was applied.
+        if key in fused_output_targets:
+            y_fp_ref, _, _, _ = _linear_op(x_fp_in, w_rot, b_rot)
+        elif _has_online_transform(aliases, "output", online_transforms):
+            y_fp_ref = _apply_online_transforms(y_fp, aliases, "output", q_weights, online_transforms)
+        else:
+            y_fp_ref = y_fp
+
         if collect_metrics:
-            # Measure mu_ratio on rotated weight/act when rotation is active so before/after captures smoothing.
-            x_mu_src = (
-                _apply_online_input_rotation(x_q_in, mod_name, q_weights, online_transforms)
-                if online_transforms
-                else x_q_in
-            )
             mu_a = compute_mu_ratio(x_mu_src)
-            mu_w = compute_mu_ratio(w_rot)
+            mu_w = compute_mu_ratio(w_mu_src)
             mu_acts.append(mu_a)
             mu_ws.append(mu_w)
-            w_err = compute_weight_error(w_rot, w_q)
-            y_err = compute_output_error(y_fp, y_q)
+            w_err = compute_weight_error(w_mu_src, w_q)
+            y_err = compute_output_error(y_fp_ref, y_q)
             weight_errs.append(w_err["rel_l2"])
             weight_sqnrs.append(w_err["sqnr_db"])
-            rel_out = math.sqrt(y_err["mse"]) / (float(y_fp.pow(2).mean().sqrt().item()) + 1e-8)
+            rel_out = math.sqrt(y_err["mse"]) / (float(y_fp_ref.pow(2).mean().sqrt().item()) + 1e-8)
             sub_records.append(
                 (
                     comp,
@@ -423,7 +477,7 @@ def _run_unit_forward(
                     },
                 )
             )
-        return y_fp, y_q
+        return y_fp, y_q, y_fp_ref
 
     y_fp_out: torch.Tensor
     y_q_out: torch.Tensor
@@ -466,7 +520,7 @@ def _run_unit_forward(
             y_q_out = y_fp_out
         else:
             x_f = x_in.to(torch.float32)
-            y_fp_out, y_q_out = _record_linear(
+            y_fp_out, y_q_out, _ = _record_linear(
                 "lm_head", lm_key, x_f, x_f, compute_q=(collect_metrics or run_quantized)
             )
 
@@ -482,33 +536,54 @@ def _run_unit_forward(
         o_key = _find_key_ending(work_weights, ("self_attn.o_proj.weight",))
         mla_key = _find_key_ending(work_weights, ("self_attn.kv_a_proj_with_mqa.weight",))
 
+        r3_transforms = [tr for tr in online_transforms if tr.get("location") == "post_rope_qk"]
+
+        def _apply_r3(t: torch.Tensor) -> torch.Tensor:
+            out_t = t
+            for tr in r3_transforms:
+                if tr.get("type") == "hadamard":
+                    out_t = apply_block_hadamard(
+                        out_t,
+                        block_size=int(tr["block_size"]),
+                        seed=tr.get("sign_seed"),
+                        inverse=bool(tr.get("inverse", False)),
+                    )
+            return out_t
+
         do_q = collect_metrics or run_quantized
         if q_key and k_key and v_key and o_key:
-            q_fp, q_q = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
-            k_fp, k_q = _record_linear("k_proj", k_key, h_attn_in, h_attn_in, compute_q=do_q)
-            v_fp, v_q = _record_linear("v_proj", v_key, h_attn_in, h_attn_in, compute_q=do_q)
+            q_fp, q_q, _ = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
+            k_fp, k_q, _ = _record_linear("k_proj", k_key, h_attn_in, h_attn_in, compute_q=do_q)
+            v_fp, v_q, v_fp_ref = _record_linear("v_proj", v_key, h_attn_in, h_attn_in, compute_q=do_q)
 
-            k_kv_q, v_kv_q = k_q, v_q
+            q_q_attn = _apply_r3(q_q) if (do_q and r3_transforms) else q_q
+            k_q_post = _apply_r3(k_q) if (do_q and r3_transforms) else k_q
+            k_kv_q, v_kv_q = k_q_post, v_q
             if do_q and primary_cfg.kv_cache is not None:
-                k_kv_q = _fake_quant_kv_tensor(k_q, primary_cfg.kv_cache, num_kv_heads, head_dim)
+                k_kv_q = _fake_quant_kv_tensor(k_q_post, primary_cfg.kv_cache, num_kv_heads, head_dim)
                 v_kv_q = _fake_quant_kv_tensor(v_q, primary_cfg.kv_cache, num_kv_heads, head_dim)
             if collect_metrics:
+                k_kv_ref = _apply_r3(k_fp) if r3_transforms else k_fp
+                v_kv_ref = v_fp_ref
                 if primary_cfg.kv_cache is not None:
-                    k_iso = _fake_quant_kv_tensor(k_fp, primary_cfg.kv_cache, num_kv_heads, head_dim)
-                    v_iso = _fake_quant_kv_tensor(v_fp, primary_cfg.kv_cache, num_kv_heads, head_dim)
+                    k_iso = _fake_quant_kv_tensor(k_kv_ref, primary_cfg.kv_cache, num_kv_heads, head_dim)
+                    v_iso = _fake_quant_kv_tensor(v_kv_ref, primary_cfg.kv_cache, num_kv_heads, head_dim)
                 else:
-                    k_iso, v_iso = k_fp, v_fp
-                kv_err_k = compute_output_error(k_fp, k_iso)
-                kv_err_v = compute_output_error(v_fp, v_iso)
+                    k_iso, v_iso = k_kv_ref, v_kv_ref
+                kv_err_k = compute_output_error(k_kv_ref, k_iso)
+                kv_err_v = compute_output_error(v_kv_ref, v_iso)
                 kv_mse = 0.5 * (kv_err_k["mse"] + kv_err_v["mse"])
                 kv_cos = 0.5 * (kv_err_k["cosine"] + kv_err_v["cosine"])
                 kv_sqnr = min(kv_err_k["sqnr_db"], kv_err_v["sqnr_db"])
-                kv_rel = math.sqrt(kv_mse) / (float(k_fp.pow(2).mean().sqrt().item()) + 1e-8)
+                kv_rel = math.sqrt(kv_mse) / (float(k_kv_ref.pow(2).mean().sqrt().item()) + 1e-8)
                 sub_records.append(
                     (
                         "kv_cache",
                         {
-                            "mu_ratio_max_mean": max(compute_mu_ratio(k_fp)["mu_ratio_max_mean"], compute_mu_ratio(v_fp)["mu_ratio_max_mean"]),
+                            "mu_ratio_max_mean": max(
+                                compute_mu_ratio(k_kv_ref)["mu_ratio_max_mean"],
+                                compute_mu_ratio(v_kv_ref)["mu_ratio_max_mean"],
+                            ),
                             "mu_ratio_p999_mean": 1.0,
                             "kurtosis": 3.0,
                             "weight_rel_l2": kv_rel if primary_cfg.kv_cache is not None else 0.0,
@@ -522,15 +597,15 @@ def _run_unit_forward(
                 )
 
             attn_ctx_fp = _attention_sdpa(q_fp, k_fp, v_fp, num_kv_heads, head_dim)
-            attn_ctx_q = _attention_sdpa(q_q, k_kv_q, v_kv_q, num_kv_heads, head_dim) if do_q else attn_ctx_fp
-            attn_out_fp, attn_out_q = _record_linear("o_proj", o_key, attn_ctx_fp, attn_ctx_q, compute_q=do_q)
+            attn_ctx_q = _attention_sdpa(q_q_attn, k_kv_q, v_kv_q, num_kv_heads, head_dim) if do_q else attn_ctx_fp
+            attn_out_fp, attn_out_q, _ = _record_linear("o_proj", o_key, attn_ctx_fp, attn_ctx_q, compute_q=do_q)
             h_post_attn_fp = x_f + attn_out_fp
             h_post_attn_q = x_f + attn_out_q
         elif mla_key and q_key:
-            q_fp, q_q = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
-            kv_fp, kv_q = _record_linear("kv_cache", mla_key, h_attn_in, h_attn_in, compute_q=do_q)
+            q_fp, q_q, _ = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
+            kv_fp, kv_q, _ = _record_linear("kv_cache", mla_key, h_attn_in, h_attn_in, compute_q=do_q)
             if o_key:
-                attn_out_fp, attn_out_q = _record_linear("o_proj", o_key, q_fp, q_q, compute_q=do_q)
+                attn_out_fp, attn_out_q, _ = _record_linear("o_proj", o_key, q_fp, q_q, compute_q=do_q)
                 h_post_attn_fp = x_f + attn_out_fp
                 h_post_attn_q = x_f + attn_out_q
             else:
@@ -553,9 +628,9 @@ def _run_unit_forward(
             sh_up_k = _find_key_ending(work_weights, ("shared_experts.up_proj.weight", "shared_expert.up_proj.weight"))
             sh_down_k = _find_key_ending(work_weights, ("shared_experts.down_proj.weight", "shared_expert.down_proj.weight"))
             if sh_gate_k and sh_up_k and sh_down_k:
-                sg_fp, sg_q = _record_linear("shared_expert", sh_gate_k, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
-                su_fp, su_q = _record_linear("shared_expert", sh_up_k, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
-                sd_fp, sd_q = _record_linear(
+                sg_fp, sg_q, _ = _record_linear("shared_expert", sh_gate_k, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
+                su_fp, su_q, _ = _record_linear("shared_expert", sh_up_k, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
+                sd_fp, sd_q, _ = _record_linear(
                     "shared_expert", sh_down_k, F.silu(sg_fp) * su_fp, F.silu(sg_q) * su_q, compute_q=do_q
                 )
                 mlp_acc_fp = mlp_acc_fp + sd_fp
@@ -568,7 +643,7 @@ def _run_unit_forward(
             routed_flat_q = torch.zeros_like(flat_q)
 
             if router_key:
-                r_fp, r_q = _record_linear("moe_router", router_key, flat_fp, flat_q, compute_q=do_q)
+                r_fp, r_q, _ = _record_linear("moe_router", router_key, flat_fp, flat_q, compute_q=do_q)
                 probs_fp = F.softmax(r_fp, dim=-1)
                 probs_q = F.softmax(r_q, dim=-1)
                 top_k = min(2, probs_fp.shape[-1])
@@ -609,9 +684,9 @@ def _run_unit_forward(
                     vals_q_use = vals_q
                     in_e_q = flat_q[tok_q] if tok_q.numel() > 0 else flat_q[:0]
 
-                eg_fp, eg_q = _record_linear("routed_expert", ek_gate, in_e_fp, in_e_q, compute_q=do_q)
-                eu_fp, eu_q = _record_linear("routed_expert", ek_up, in_e_fp, in_e_q, compute_q=do_q)
-                ed_fp, ed_q = _record_linear(
+                eg_fp, eg_q, _ = _record_linear("routed_expert", ek_gate, in_e_fp, in_e_q, compute_q=do_q)
+                eu_fp, eu_q, _ = _record_linear("routed_expert", ek_up, in_e_fp, in_e_q, compute_q=do_q)
+                ed_fp, ed_q, _ = _record_linear(
                     "routed_expert",
                     ek_down,
                     F.silu(eg_fp) * eu_fp,
@@ -639,9 +714,9 @@ def _run_unit_forward(
             u_key = _find_key_ending(work_weights, ("mlp.up_proj.weight",))
             d_key = _find_key_ending(work_weights, ("mlp.down_proj.weight",))
             if g_key and u_key and d_key:
-                gf_fp, gf_q = _record_linear("gate_proj", g_key, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
-                uf_fp, uf_q = _record_linear("up_proj", u_key, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
-                df_fp, df_q = _record_linear(
+                gf_fp, gf_q, _ = _record_linear("gate_proj", g_key, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
+                uf_fp, uf_q, _ = _record_linear("up_proj", u_key, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
+                df_fp, df_q, _ = _record_linear(
                     "down_proj", d_key, F.silu(gf_fp) * uf_fp, F.silu(gf_q) * uf_q, compute_q=do_q
                 )
                 y_fp_out = h_post_attn_fp + df_fp

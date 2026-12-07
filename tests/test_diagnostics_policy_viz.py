@@ -26,11 +26,14 @@ from quantools.diagnostics import (
 from quantools.distributed import ActivationCache, LayerStreamingEngine
 from quantools.io.decoder import DecoderRegistry
 from quantools.io.loader import LazyShardLoader, StorageTransport
+from quantools.diagnostics.sensitivity import _fake_quant_kv_tensor
 from quantools.schema.recipe import (
     EvalGateConfig,
     KVCacheConfig,
+    OverrideRule,
     QuantScheme,
     Recipe,
+    TransformConfig,
     load_recipe,
     resolve_unit_config,
     save_recipe,
@@ -361,8 +364,23 @@ def test_visualizer_outputs_4_png_charts_and_interactive_html_with_annotations(t
 
 
 def test_sensitivity_handles_tied_dense_model(tiny_dense_tied_dir: Path, tmp_path: Path) -> None:
-    topo = parse_topology(tiny_dense_tied_dir)
-    loader = LazyShardLoader(tiny_dense_tied_dir, topo, DecoderRegistry())
+    # Clone tiny_dense_tied_dir and inject an outlier channel into tied embed/lm_head weights.
+    model_dir = tmp_path / "tied_outlier"
+    shutil.copytree(tiny_dense_tied_dir, model_dir)
+    index_data = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    emb_shard = index_data["weight_map"]["model.embed_tokens.weight"]
+    shard_path = model_dir / emb_shard
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(shard_path, framework="pt", device="cpu") as f:
+        for k in f.keys():
+            tensors[k] = f.get_tensor(k)
+    w_emb = tensors["model.embed_tokens.weight"].to(torch.float32).clone()
+    w_emb[:, 0] = w_emb[:, 0] * 50.0 + 2.5
+    tensors["model.embed_tokens.weight"] = w_emb.to(torch.bfloat16)
+    save_file(tensors, shard_path)
+
+    topo = parse_topology(model_dir)
+    loader = LazyShardLoader(model_dir, topo, DecoderRegistry())
     dist_ctx = DistContext()
     engine = LayerStreamingEngine(
         topology=topo,
@@ -371,9 +389,136 @@ def test_sensitivity_handles_tied_dense_model(tiny_dense_tied_dir: Path, tmp_pat
         profiler=StageProfiler(),
         dist_ctx=dist_ctx,
     )
-    recipe = Recipe(model_path=str(tiny_dense_tied_dir), output_dir=str(tmp_path / "out"))
+    base_recipe = Recipe(model_path=str(model_dir), output_dir=str(tmp_path / "out"))
     calib_tokens = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
-    report = run_sensitivity_diagnosis(engine, loader, recipe, calib_tokens, top_k_e2e=3)
-    assert any(m.unit_name == "lm_head" for m in report.unit_metrics)
-    assert "lm_head" in report.topk_e2e
+    report_base = run_sensitivity_diagnosis(engine, loader, base_recipe, calib_tokens, top_k_e2e=3)
+    assert any(m.unit_name == "lm_head" for m in report_base.unit_metrics)
+    assert "lm_head" in report_base.topk_e2e
+    lm_base = next(m for m in report_base.unit_metrics if m.unit_name == "lm_head")
+    assert lm_base.mu_ratio_max_mean > 20.0
+
+    # Applying a unit_local rotation override to tied lm_head must apply online rotation and smooth outliers.
+    rot_recipe = base_recipe.model_copy(
+        update={
+            "overrides": [
+                OverrideRule(
+                    pattern="lm_head",
+                    scheme=QuantScheme(w_bits=8, w_strategy="channel", group_size=None, a_bits=8, a_type="int"),
+                    transform=TransformConfig(method="hadamard", scope="unit_local", block_size=32, mode="auto_fuse_or_online"),
+                )
+            ]
+        }
+    )
+    report_rot = run_sensitivity_diagnosis(engine, loader, rot_recipe, calib_tokens, top_k_e2e=3)
+    lm_rot = next(m for m in report_rot.unit_metrics if m.unit_name == "lm_head")
+    assert lm_rot.mu_ratio_max_mean < lm_base.mu_ratio_max_mean
+    assert lm_rot.output_cosine > 0.90
+    assert (lm_rot.e2e_kl_div or 0.0) <= (lm_base.e2e_kl_div or 0.0) + 1e-6
+
+
+def test_stage0_transform_and_decoder_r2_r3_metrics_consistency(
+    tiny_moe_bf16_dir: Path, tmp_path: Path
+) -> None:
+    model_dir = _clone_and_perturb_tiny_moe(tiny_moe_bf16_dir, tmp_path / "perturbed_s0")
+    topo = parse_topology(model_dir)
+    loader = LazyShardLoader(model_dir, topo, DecoderRegistry())
+    dist_ctx = DistContext()
+    engine = LayerStreamingEngine(
+        topology=topo,
+        transport=StorageTransport(mode="shared_posix", dist_ctx=dist_ctx),
+        cache=ActivationCache(mode="gpu_stream", cache_dir=None, dtype=torch.bfloat16),
+        profiler=StageProfiler(),
+        dist_ctx=dist_ctx,
+    )
+    calib_tokens = torch.tensor([[1, 5, 13, 27, 42, 64]], dtype=torch.long)
+
+    # 1. Stage-0 R1 transform must be applied during sensitivity diagnosis and smooth lm_head outlier.
+    plain_recipe = Recipe(model_path=str(model_dir), output_dir=str(tmp_path / "out1"))
+    s0_recipe = plain_recipe.model_copy(
+        update={
+            "stage0_transform": TransformConfig(
+                method="hadamard", scope="stage0_global", block_size=64, mode="offline_only"
+            )
+        }
+    )
+    rep_plain = run_sensitivity_diagnosis(engine, loader, plain_recipe, calib_tokens, top_k_e2e=2)
+    rep_s0 = run_sensitivity_diagnosis(engine, loader, s0_recipe, calib_tokens, top_k_e2e=2)
+    lm_plain = next(m for m in rep_plain.unit_metrics if m.unit_name == "lm_head")
+    lm_s0 = next(m for m in rep_s0.unit_metrics if m.unit_name == "lm_head")
+    assert lm_s0.mu_ratio_max_mean < lm_plain.mu_ratio_max_mean
+    assert (lm_s0.e2e_kl_div or 0.0) < (lm_plain.e2e_kl_div or 1.0)
+
+    # 2. Decoder unit_local R2/R3/R4 rotation (both auto_fuse_or_online and online_only)
+    # must measure v_proj and kv_cache in the rotated basis (cosine > 0.90, not near-zero).
+    for rot_mode in ("auto_fuse_or_online", "online_only"):
+        dec_rot_recipe = Recipe(
+            model_path=str(model_dir),
+            output_dir=str(tmp_path / f"out_{rot_mode}"),
+            kv_cache=KVCacheConfig(bits=8, type="float", float_dtype="fp8_e4m3", strategy="head"),
+            overrides=[
+                OverrideRule(
+                    pattern="model.layers.0",
+                    transform=TransformConfig(
+                        method="hadamard", scope="unit_local", block_size=32, mode=rot_mode  # type: ignore[arg-type]
+                    ),
+                )
+            ],
+        )
+        rep_dec = run_sensitivity_diagnosis(engine, loader, dec_rot_recipe, calib_tokens, top_k_e2e=1)
+        l0 = next(m for m in rep_dec.unit_metrics if m.unit_name == "model.layers.0")
+        assert l0.submodule_metrics["v_proj"]["output_cosine"] > 0.90
+        assert l0.submodule_metrics["kv_cache"]["output_cosine"] > 0.90
+
+
+def test_block_kv_fake_quant_handles_non_divisible_head_dim_and_viz_scales_above_1(tmp_path: Path) -> None:
+    # Non-divisible head_dim=40 with block_shape=[8, 16] must pad and slice cleanly without error.
+    kv_t = torch.randn(2, 5, 2 * 40, dtype=torch.float32)
+    kv_cfg = KVCacheConfig(bits=8, type="int", strategy="block", block_shape=[8, 16])
+    deq = _fake_quant_kv_tensor(kv_t, kv_cfg, num_kv_heads=2, head_dim=40)
+    assert deq.shape == kv_t.shape
+    assert torch.isfinite(deq).all()
+
+    # Chart 1 high_weight_err callout & Chart 3 percentage/PPL scores > 1.05.
+    from quantools.diagnostics.visualizer import _render_chart1_png, _render_chart3_png
+    from matplotlib.figure import Figure
+
+    metrics = [
+        UnitMetrics("model.layers.0", 6.0, 4.0, 3.0, 0.12, 18.0, 0.002, 0.996, 22.0, e2e_kl_div=0.01),
+        UnitMetrics("model.layers.1", 8.5, 5.2, 4.0, 0.44, 7.2, 0.050, 0.920, 10.0, e2e_kl_div=None),
+        UnitMetrics("lm_head", 40.0, 18.0, 30.0, 0.30, 10.5, 0.080, 0.900, 9.5, e2e_kl_div=0.18),
+    ]
+    report = DiagnosticReport(unit_metrics=metrics, component_matrix={"q_proj": {"model.layers.0": 0.12}}, topk_e2e={})
+    base_recipe = Recipe(model_path="/models/tiny", output_dir=str(tmp_path), defaults=QuantScheme(w_bits=4))
+    _, decisions = generate_adaptive_recipe(base_recipe, report)
+    assert any(d.unit_name == "model.layers.1" and d.anomaly_type == "high_weight_err" for d in decisions)
+
+    # Verify Chart 1 and Chart 3 render with percentage scores > 1.05 (e.g. 89.0 vs 85.5) and zero warnings.
+    eval_pct = {
+        "baseline": {"gsm8k_pct": 89.0, "mmlu_pct": 78.2},
+        "quantized": {"gsm8k_pct": 85.5, "mmlu_pct": 75.8},
+        "patched": {"gsm8k_pct": 88.6, "mmlu_pct": 77.9},
+    }
+    artifacts = render_diagnostic_charts(report, decisions, tmp_path / "viz_pct", eval_comparison=eval_pct)
+    for path in artifacts.values():
+        assert path.exists()
+
+    # Explicitly assert Chart 3 left axis ylim accommodates scores > 1.05 rather than clipping at 1.05.
+    captured_figs: list[Figure] = []
+
+    import quantools.diagnostics.visualizer as viz_mod
+    orig_fn = viz_mod._save_fig
+    try:
+        viz_mod._save_fig = lambda fig, p: (captured_figs.append(fig), orig_fn(fig, p))[1]
+        _render_chart1_png(report, decisions, tmp_path / "c1_check.png")
+        _render_chart3_png(report, decisions, tmp_path / "c3_check.png", eval_comparison=eval_pct)
+    finally:
+        viz_mod._save_fig = orig_fn
+
+    c1_fig, c3_fig = captured_figs[0], captured_figs[1]
+    # Chart 1 high_weight_err annotation is anchored onto Panel 2's Weight Rel-L2 axis (ax2_r = axes[4]).
+    ax2_r_texts = [t.get_text() for t in c1_fig.axes[4].texts]
+    assert any("model.layers.1" in txt for txt in ax2_r_texts)
+    # Chart 3 left axis ylim must exceed 89.0 * 1.15 (> 100), never clipped at 1.05.
+    assert c3_fig.axes[0].get_ylim()[1] >= 89.0 * 1.1
+
 

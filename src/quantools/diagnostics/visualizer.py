@@ -115,7 +115,9 @@ def _render_chart1_png(
     # Explicit anomaly callouts on Chart 1
     name_to_idx = {n: i for i, n in enumerate(names)}
     y2_max = max(mu_vals, default=1.0)
+    y2_r_max = max(rel_l2_vals, default=1.0)
     y1_max = max(kl_vals, default=0.1)
+    y1_r_max = max(sqnr_vals, default=1.0)
     for k, d in enumerate(decisions):
         if d.unit_name not in name_to_idx:
             continue
@@ -125,26 +127,26 @@ def _render_chart1_png(
         label_txt = f"[Anomaly] {d.unit_name}: {d.reason}\n-> {d.action_summary}"
         if d.anomaly_type == "high_mu_ratio":
             y_pt = mu_vals[i]
-            ax2.annotate(
-                label_txt,
-                xy=(i, y_pt),
-                xytext=(x_shift, -y_shift if y_pt > 0.7 * y2_max else y_shift),
-                textcoords="offset points",
-                fontsize=7.5,
-                bbox=dict(boxstyle="round,pad=0.25", fc="#fef3c7", ec="#b91c1c", lw=0.9),
-                arrowprops=dict(arrowstyle="->", color="#b91c1c", lw=1.1),
-            )
-        else:
+            target_ax, ref_max = ax2, y2_max
+        elif d.anomaly_type == "high_weight_err":
+            y_pt = rel_l2_vals[i]
+            target_ax, ref_max = ax2_r, y2_r_max
+        elif kl_vals[i] > 0.0:
             y_pt = kl_vals[i]
-            ax1.annotate(
-                label_txt,
-                xy=(i, y_pt),
-                xytext=(x_shift, -y_shift if y_pt > 0.7 * max(y1_max, 1e-6) else y_shift),
-                textcoords="offset points",
-                fontsize=7.5,
-                bbox=dict(boxstyle="round,pad=0.25", fc="#fef3c7", ec="#b91c1c", lw=0.9),
-                arrowprops=dict(arrowstyle="->", color="#b91c1c", lw=1.1),
-            )
+            target_ax, ref_max = ax1, y1_max
+        else:
+            y_pt = sqnr_vals[i]
+            target_ax, ref_max = ax1_r, y1_r_max
+
+        target_ax.annotate(
+            label_txt,
+            xy=(i, y_pt),
+            xytext=(x_shift, -y_shift if y_pt > 0.7 * max(ref_max, 1e-6) else y_shift),
+            textcoords="offset points",
+            fontsize=7.5,
+            bbox=dict(boxstyle="round,pad=0.25", fc="#fef3c7", ec="#b91c1c", lw=0.9),
+            arrowprops=dict(arrowstyle="->", color="#b91c1c", lw=1.1),
+        )
 
     # Panel 3: Strategy color strip
     strategies = [_classify_strategy(n, dec_by_unit.get(n)) for n in names]
@@ -235,19 +237,25 @@ def _render_chart3_png(
         datasets = [k for k in base_map if k in quant_map]
         x = np.arange(len(datasets))
         width = 0.25 if patch_map else 0.35
-        ax_l.bar(x - width, [float(base_map[d]) for d in datasets], width=width, label="Baseline", color="#3b82f6")
-        ax_l.bar(x, [float(quant_map[d]) for d in datasets], width=width, label="Quantized (Init)", color="#ef4444")
+        base_vals = [float(base_map[d]) for d in datasets]
+        quant_vals = [float(quant_map[d]) for d in datasets]
+        all_scores = base_vals + quant_vals
+        ax_l.bar(x - width, base_vals, width=width, label="Baseline", color="#3b82f6")
+        ax_l.bar(x, quant_vals, width=width, label="Quantized (Init)", color="#ef4444")
         if patch_map:
+            patch_vals = [float(patch_map.get(d, quant_map[d])) for d in datasets]
+            all_scores.extend(patch_vals)
             ax_l.bar(
                 x + width,
-                [float(patch_map.get(d, quant_map[d])) for d in datasets],
+                patch_vals,
                 width=width,
                 label="After Patch",
                 color="#10b981",
             )
         ax_l.set_xticks(x)
         ax_l.set_xticklabels(datasets)
-        ax_l.set_ylim(0.0, 1.05)
+        max_score = max(all_scores, default=1.0)
+        ax_l.set_ylim(0.0, max(1.05, max_score * 1.15))
         ax_l.set_ylabel("Score")
         ax_l.legend(fontsize=8)
     else:
@@ -370,13 +378,20 @@ def _render_interactive_html(
         if d.unit_name not in name_to_idx:
             continue
         idx = name_to_idx[d.unit_name]
-        y_val = mu_vals[idx] if d.anomaly_type == "high_mu_ratio" else kl_vals[idx]
-        target_row = 2 if d.anomaly_type == "high_mu_ratio" else 1
+        if d.anomaly_type == "high_mu_ratio":
+            y_val, target_row, sec_y = mu_vals[idx], 2, False
+        elif d.anomaly_type == "high_weight_err":
+            y_val, target_row, sec_y = rel_vals[idx], 2, True
+        elif kl_vals[idx] > 0.0:
+            y_val, target_row, sec_y = kl_vals[idx], 1, False
+        else:
+            y_val, target_row, sec_y = sqnr_vals[idx], 1, True
         fig1.add_annotation(
             x=x_labels[idx],
             y=y_val,
             row=target_row,
             col=1,
+            secondary_y=sec_y,
             text=f"[Anomaly] {d.unit_name}: {d.action_summary}",
             showarrow=True,
             arrowhead=2,
