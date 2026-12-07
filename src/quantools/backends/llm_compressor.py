@@ -25,6 +25,14 @@ from quantools.schema.types import ActivationBatch, DistContext, LayerUnit, Quan
 
 _SUPPORTED_ALGORITHMS = frozenset({"rtn", "gptq", "awq", "fp8", "smoothquant"})
 
+_EXTRA_KEYS_BY_ALGO: dict[str, tuple[str, ...]] = {
+    "gptq": ("dampening_frac", "actorder", "block_size", "sequential_targets"),
+    "awq": ("duo_scaling", "mappings", "sequential_targets"),
+    "smoothquant": ("smoothing_strength", "mappings", "ignore"),
+    "rtn": ("sequential_targets",),
+    "fp8": ("sequential_targets",),
+}
+
 
 def _import_llmcompressor() -> dict[str, Any]:
     """Lazy-import llm-compressor module-level modifiers without ever touching oneshot()."""
@@ -71,30 +79,58 @@ class _SingleLinearWrapper(nn.Module):
         linear = nn.Linear(in_f, out_f, bias=False, device=weight.device, dtype=work_dtype)
         with torch.no_grad():
             linear.weight.copy_(weight.to(dtype=work_dtype))
-        self.mod_name = mod_name
+        # Bookkeeping attribute kept on the wrapper (never passed to Pydantic modifier kwargs).
+        self.module_name = mod_name
         self.linear = linear
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.linear(x.to(device=self.linear.weight.device, dtype=self.linear.weight.dtype))
 
 
-def _build_modifier_kwargs(stem: str, scheme: QuantScheme) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {
-        "targets": [stem],
-        "module_name": stem,
+def _build_lc_config_group(scheme: QuantScheme) -> dict[str, Any]:
+    weights_cfg: dict[str, Any] = {
         "num_bits": scheme.w_bits,
-        "w_type": scheme.w_type,
-        "w_float_dtype": scheme.w_float_dtype,
+        "type": scheme.w_type,
         "symmetric": scheme.w_symmetric,
         "strategy": scheme.w_strategy,
-        "group_size": scheme.group_size,
-        "a_bits": scheme.a_bits,
-        "a_type": scheme.a_type,
-        "a_symmetric": scheme.a_symmetric,
-        "a_dynamic": scheme.a_dynamic,
-        "a_strategy": scheme.a_strategy,
+        "dynamic": False,
     }
-    kwargs.update(scheme.extra)
+    if scheme.w_strategy == "group":
+        weights_cfg["group_size"] = scheme.group_size if scheme.group_size is not None else 128
+
+    group: dict[str, Any] = {
+        "targets": ["Linear"],
+        "weights": weights_cfg,
+    }
+    if scheme.a_bits is not None:
+        group["input_activations"] = {
+            "num_bits": scheme.a_bits,
+            "type": scheme.a_type or "int",
+            "symmetric": scheme.a_symmetric,
+            "strategy": scheme.a_strategy,
+            "dynamic": scheme.a_dynamic,
+        }
+    return {"group_0": group}
+
+
+def _build_modifier_kwargs(algo: str, scheme: QuantScheme) -> dict[str, Any]:
+    """Build upstream llm-compressor-aligned modifier kwargs (no QuanTools-internal extra fields)."""
+    if algo == "smoothquant":
+        kwargs: dict[str, Any] = {
+            "smoothing_strength": float(scheme.extra.get("smoothing_strength", 0.5)),
+        }
+        for key in _EXTRA_KEYS_BY_ALGO["smoothquant"]:
+            if key in scheme.extra and key not in kwargs:
+                kwargs[key] = scheme.extra[key]
+        return kwargs
+
+    kwargs = {
+        "targets": ["Linear"],
+        "config_groups": _build_lc_config_group(scheme),
+    }
+    for key in _EXTRA_KEYS_BY_ALGO.get(algo, ()):
+        if key in scheme.extra:
+            kwargs[key] = scheme.extra[key]
     return kwargs
 
 
@@ -193,7 +229,7 @@ class LLMCompressorBackend:
 
             wrapper = _SingleLinearWrapper(stem, tensor.to(device=target_device))
             mod_cls = modifier_map[algo]
-            modifier = mod_cls(**_build_modifier_kwargs(stem, cfg.scheme))
+            modifier = mod_cls(**_build_modifier_kwargs(algo, cfg.scheme))
             _run_modifier_on_module(modifier, wrapper, act_x.to(device=target_device) if act_x is not None else None)
 
             mod_buffers = dict(wrapper.linear.named_buffers())

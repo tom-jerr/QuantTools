@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Mapping
 from typing import Any
 
@@ -42,8 +43,15 @@ class _UnitModuleWrapper(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self._key_to_mod: dict[str, nn.Linear] = {}
+        self._per_mod_inputs: dict[str, torch.Tensor] = {}
 
-    def add_linear(self, full_key: str, rel_mod_path: str, weight: torch.Tensor) -> None:
+    def add_linear(
+        self,
+        full_key: str,
+        rel_mod_path: str,
+        weight: torch.Tensor,
+        calib_x: torch.Tensor,
+    ) -> None:
         out_f, in_f = int(weight.shape[0]), int(weight.shape[1])
         work_dtype = weight.dtype if weight.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.bfloat16
         linear = nn.Linear(in_f, out_f, bias=False, device=weight.device, dtype=work_dtype)
@@ -60,9 +68,47 @@ class _UnitModuleWrapper(nn.Module):
             curr = nxt
         curr.add_module(parts[-1], linear)
         self._key_to_mod[full_key] = linear
+        self._per_mod_inputs[full_key] = calib_x
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        outs: list[torch.Tensor] = []
+        for key, mod in self._key_to_mod.items():
+            if x.shape[-1] == mod.in_features:
+                act = x
+            elif key in self._per_mod_inputs and self._per_mod_inputs[key].shape[-1] == mod.in_features:
+                act = self._per_mod_inputs[key]
+            else:
+                continue
+            y = mod(act.to(device=mod.weight.device, dtype=mod.weight.dtype))
+            outs.append(y.reshape(-1, mod.out_features))
+        if not outs:
+            return x
+        min_rows = min(o.shape[0] for o in outs)
+        return torch.cat([o[:min_rows] for o in outs], dim=-1)
 
 
-def _build_autoround_kwargs(scheme: QuantScheme) -> dict[str, Any]:
+def _scheme_group_signature(scheme: QuantScheme) -> tuple[Any, ...]:
+    return (
+        scheme.w_bits,
+        scheme.w_type,
+        scheme.w_float_dtype,
+        scheme.w_symmetric,
+        scheme.w_strategy,
+        scheme.group_size if scheme.w_strategy == "group" else None,
+        scheme.a_bits,
+        scheme.a_type,
+        scheme.a_symmetric,
+        scheme.a_dynamic,
+        scheme.a_strategy,
+        tuple(sorted((k, repr(v)) for k, v in scheme.extra.items())),
+    )
+
+
+def _build_autoround_kwargs(
+    scheme: QuantScheme,
+    auto_round_cls: Any,
+    group_calib_x: torch.Tensor,
+) -> dict[str, Any]:
     extra = scheme.extra
     kwargs: dict[str, Any] = {
         "bits": scheme.w_bits,
@@ -86,6 +132,20 @@ def _build_autoround_kwargs(scheme: QuantScheme) -> dict[str, Any]:
     for k, v in extra.items():
         if k not in kwargs and k != "a_float_dtype":
             kwargs[k] = v
+
+    try:
+        sig = inspect.signature(auto_round_cls.__init__)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+
+    if "dataloader" in params or has_var_kw:
+        kwargs["dataloader"] = [group_calib_x]
+    elif "calib_data" in params:
+        kwargs["calib_data"] = group_calib_x
+
     return kwargs
 
 
@@ -120,8 +180,10 @@ class AutoRoundBackend:
         resolved_ignore_mode: str | None = None
         target_device = dist_ctx.device if dist_ctx is not None else torch.device("cpu")
 
-        wrapper = _UnitModuleWrapper()
-        active_entries: list[tuple[str, torch.Tensor, ResolvedModuleConfig, torch.Tensor, int | None]] = []
+        grouped_entries: dict[
+            tuple[Any, ...],
+            list[tuple[str, torch.Tensor, ResolvedModuleConfig, torch.Tensor, int | None]],
+        ] = {}
         prefix = f"{unit.name}."
         empty_global_calib = calib_inputs is None or calib_inputs.hidden_states.numel() == 0
 
@@ -159,20 +221,33 @@ class AutoRoundBackend:
                 )
                 continue
 
-            rel_path = stem[len(prefix) :] if stem.startswith(prefix) else stem
-            wrapper.add_linear(key, rel_path, tensor.to(device=target_device))
-            active_entries.append((key, tensor, cfg, act_x, expert_id))
+            sig = _scheme_group_signature(cfg.scheme)
+            grouped_entries.setdefault(sig, []).append((key, tensor, cfg, act_x, expert_id))
 
-        if active_entries:
-            ar_kwargs = _build_autoround_kwargs(primary_cfg.scheme)
+        for entries in grouped_entries.values():
+            wrapper = _UnitModuleWrapper()
+            for key, tensor, _, act_x, _ in entries:
+                stem = key[: -len(".weight")]
+                rel_path = stem[len(prefix) :] if stem.startswith(prefix) else stem
+                wrapper.add_linear(
+                    key,
+                    rel_path,
+                    tensor.to(device=target_device),
+                    act_x.to(device=target_device),
+                )
+
+            group_scheme = entries[0][2].scheme
+            group_calib_x = (
+                calib_inputs.hidden_states.to(device=target_device)
+                if calib_inputs is not None
+                else entries[0][3].to(device=target_device)
+            )
+            ar_kwargs = _build_autoround_kwargs(group_scheme, auto_round_cls, group_calib_x)
             ar = auto_round_cls(wrapper, **ar_kwargs)
             ar_result = ar.quantize()
-            if isinstance(ar_result, tuple):
-                q_model = ar_result[0]
-            else:
-                q_model = ar_result
+            q_model = ar_result[0] if isinstance(ar_result, tuple) else ar_result
 
-            for key, orig_w, cfg, act_x, expert_id in active_entries:
+            for key, orig_w, cfg, act_x, expert_id in entries:
                 stem = key[: -len(".weight")]
                 rel_path = stem[len(prefix) :] if stem.startswith(prefix) else stem
                 sub_mod = wrapper._key_to_mod[key]

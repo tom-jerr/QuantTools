@@ -287,11 +287,12 @@ def _install_fake_llmcompressor(
             observed_kwargs.append({"cls": type(self).__name__, **kwargs})
 
         def quantize_module(self, module: torch.nn.Module, inputs: torch.Tensor | None = None) -> None:
+            mod_id = getattr(module, "module_name", "")
             for name, sub in module.named_modules():
                 if isinstance(sub, torch.nn.Linear):
                     if inputs is not None and inputs.shape[0] == 0:
                         raise ZeroDivisionError("Simulated Hessian division by zero on 0-token input!")
-                    observed_modules.append(name or self.kwargs.get("module_name", "linear"))
+                    observed_modules.append(mod_id or name)
 
     class GPTQModifier(_BaseMockModifier):
         pass
@@ -337,6 +338,12 @@ def _install_fake_auto_round(
             observed_calls.append({"model": model, **kwargs})
 
         def quantize(self) -> tuple[torch.nn.Module, dict[str, Any]]:
+            dataloader = self.kwargs.get("dataloader") or []
+            assert len(dataloader) > 0, "AutoRound must receive calibration activations via dataloader"
+            with torch.no_grad():
+                for batch in dataloader:
+                    out = self.model(batch)
+                    assert torch.isfinite(out.to(torch.float32)).all()
             return self.model, {}
 
     ar_pkg.AutoRound = AutoRound  # type: ignore[attr-defined]
@@ -393,6 +400,7 @@ def test_zero_token_moe_expert_falls_back_to_rtn_without_nan(monkeypatch: pytest
         )
         res_lc = LLMCompressorBackend().quantize_unit(unit, weights, calib, lc_cfg, DistContext())
         assert any("expert 2" in w.lower() for w in res_lc.warnings)
+        assert any("experts.0" in m for m in obs_lc_mods)
         assert not any("experts.2" in m for m in obs_lc_mods)
         assert "model.layers.0.mlp.experts.2.down_proj.weight" in res_lc.tensors
         assert "model.layers.0.mlp.experts.2.down_proj.weight_scale" in res_lc.tensors
@@ -490,9 +498,17 @@ def test_llm_compressor_and_auto_round_adapters_contract_with_mocks(monkeypatch:
         assert res.unit_name == unit.name
         assert len(obs_lc_mods) > 0
         assert len(obs_lc_kwargs) > 0
+        for kw in obs_lc_kwargs:
+            for forbidden in ("module_name", "w_type", "w_float_dtype", "a_bits", "a_type", "a_symmetric", "a_dynamic", "a_strategy"):
+                assert forbidden not in kw
+            if algo == "smoothquant":
+                assert "smoothing_strength" in kw
+            else:
+                assert kw["targets"] == ["Linear"]
+                assert "config_groups" in kw
         assert len(res.config_groups) >= 1
 
-    # 3. Verify auto-round hyperparameter forwarding
+    # 3. Verify auto-round hyperparameter forwarding & calibration activation delivery
     obs_ar_calls: list[dict[str, Any]] = []
     _install_fake_auto_round(monkeypatch, obs_ar_calls)
     ar_cfg = ResolvedModuleConfig(
@@ -519,3 +535,43 @@ def test_llm_compressor_and_auto_round_adapters_contract_with_mocks(monkeypatch:
     assert call_kw["lr"] == 5e-3
     assert call_kw["enable_minmax_tuning"] is False
     assert call_kw["batch_size"] == 4
+    assert "dataloader" in call_kw and len(call_kw["dataloader"]) == 1
+
+    # 4. Verify AutoRoundBackend honors heterogeneous per-module unit_cfg overrides
+    obs_ar_calls.clear()
+    het_ar_cfg = {
+        "default": ar_cfg,
+        "model.layers.0.self_attn.q_proj": ResolvedModuleConfig(
+            unit_name=unit.name,
+            module_name="model.layers.0.self_attn.q_proj",
+            scheme=QuantScheme(
+                backend="auto_round",
+                algorithm="auto_round",
+                w_bits=8,
+                w_symmetric=True,
+                w_strategy="group",
+                group_size=64,
+                extra={"iters": 20},
+            ),
+        ),
+        "model.layers.0.mlp.shared_experts.gate_proj": ResolvedModuleConfig(
+            unit_name=unit.name,
+            module_name="model.layers.0.mlp.shared_experts.gate_proj",
+            scheme=QuantScheme(
+                backend="auto_round",
+                algorithm="auto_round",
+                w_bits=4,
+                w_symmetric=True,
+                w_strategy="group",
+                group_size=16,
+                extra={"iters": 30},
+            ),
+        ),
+    }
+    res_het_ar = AutoRoundBackend().quantize_unit(unit, weights, calib, het_ar_cfg, DistContext())
+    assert len(obs_ar_calls) == 3
+    called_pairs = {(c["bits"], c["group_size"], c["iters"]) for c in obs_ar_calls}
+    assert called_pairs == {(4, 32, 50), (8, 64, 20), (4, 16, 30)}
+    assert res_het_ar.tensors["model.layers.0.self_attn.q_proj.weight_scale"].shape == (64, 1)
+    assert res_het_ar.tensors["model.layers.0.mlp.shared_experts.gate_proj.weight_scale"].shape == (64, 4)
+    assert len(res_het_ar.config_groups) == 3
