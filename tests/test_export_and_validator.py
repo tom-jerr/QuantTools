@@ -65,7 +65,15 @@ def _make_mixed_unit_and_weights(
 
 
 def test_int4_pack_unpack_roundtrip_and_mixed_config_groups(tmp_path: Path) -> None:
-    # 1. Direct INT4 pack/unpack roundtrip: signed [-8, 7], non-divisible cols, and unsigned [0, 15]
+    # 1. Direct INT4 pack/unpack roundtrip: upstream +8 offset-binary bit layout (-8->0x0, 0->0x8, 7->0xF)
+    layout_vec = torch.tensor([[-8, 0, 7, -1, 1, -7, 3, -4]], dtype=torch.int8)
+    layout_packed, layout_shape = pack_int4_to_int32(layout_vec, signed=True)
+    word = int(layout_packed.item())
+    assert (word >> 0) & 0xF == 0x0
+    assert (word >> 4) & 0xF == 0x8
+    assert (word >> 8) & 0xF == 0xF
+    assert torch.equal(unpack_int32_to_int4(layout_packed, layout_shape, signed=True), layout_vec)
+
     q_signed = torch.randint(-8, 8, (17, 37), dtype=torch.int8)
     packed_s, shape_s = pack_int4_to_int32(q_signed)
     assert packed_s.dtype == torch.int32
@@ -76,12 +84,43 @@ def test_int4_pack_unpack_roundtrip_and_mixed_config_groups(tmp_path: Path) -> N
     assert unpacked_s.dtype == torch.int8
     assert torch.equal(unpacked_s, q_signed)
 
+    # Unsigned asymmetric [0, 15] including values confined to [0, 7] must stay unshifted when signed=False
     q_unsigned = torch.randint(0, 16, (9, 26), dtype=torch.uint8)
     packed_u, shape_u = pack_int4_to_int32(q_unsigned)
     assert packed_u.dtype == torch.int32
     assert packed_u.shape == (9, math.ceil(26 / 8))
     unpacked_u = unpack_int32_to_int4(packed_u, shape_u, signed=False)
     assert torch.equal(unpacked_u.to(torch.uint8), q_unsigned)
+
+    q_asym_small = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7]], dtype=torch.int8)
+    res_asym_small = QuantizedUnitResult(
+        unit_name="model.layers.0",
+        tensors={
+            "model.layers.0.proj.weight": q_asym_small,
+            "model.layers.0.proj.weight_scale": torch.ones((1, 1), dtype=torch.float32),
+            "model.layers.0.proj.weight_zero_point": torch.zeros((1, 1), dtype=torch.int32),
+        },
+        config_groups=[
+            {
+                "group_name": "g_asym",
+                "targets": ["model.layers.0.proj"],
+                "weights": {"num_bits": 4, "type": "int", "symmetric": False, "strategy": "group", "group_size": 8},
+            }
+        ],
+    )
+    packed_asym_tensors, _ = format_unit_tensors(res_asym_small)
+    asym_word = int(packed_asym_tensors["model.layers.0.proj.weight_packed"].item())
+    assert (asym_word >> 0) & 0xF == 0x0
+    assert (asym_word >> 4) & 0xF == 0x1
+    assert (asym_word >> 28) & 0xF == 0x7
+    assert torch.equal(
+        unpack_int32_to_int4(
+            packed_asym_tensors["model.layers.0.proj.weight_packed"],
+            packed_asym_tensors["model.layers.0.proj.weight_shape"],
+            signed=False,
+        ).to(torch.int8),
+        q_asym_small,
+    )
 
     # 2. Mixed precision checkpoint: INT4 group-wise + INT8 channel-wise + FP8 + BF16 ignore + KV per-head + online Hadamard
     unit, weights = _make_mixed_unit_and_weights("model.layers.0", h=64, kv_dim=32)
@@ -361,87 +400,176 @@ def test_hotswap_preserves_untouched_shards_and_rejects_stage0_r1_diff(tmp_path:
         ShardExporter(out_dir, src_cfg).finalize(recipe_bad_r1, topo)
 
 
-def test_preserve_source_vs_upcast_bf16_on_block_fp8_ignore_layer(tiny_moe_fp8_dir: Path, tmp_path: Path) -> None:
-    topo = parse_topology(tiny_moe_fp8_dir)
-    src_cfg = json.loads((tiny_moe_fp8_dir / "config.json").read_text(encoding="utf-8"))
-    loader = LazyShardLoader(tiny_moe_fp8_dir, topo, DecoderRegistry())
-    unit = topo.units[1]  # model.layers.0
-    backend = NativeRTNBackend()
+def test_preserve_source_vs_upcast_bf16_on_block_fp8_and_fp4_ignore_layer(
+    tiny_moe_fp8_dir: Path,
+    tiny_moe_fp4_dir: Path,
+    tmp_path: Path,
+) -> None:
+    topo_fp8 = parse_topology(tiny_moe_fp8_dir)
+    src_cfg_fp8 = json.loads((tiny_moe_fp8_dir / "config.json").read_text(encoding="utf-8"))
+    src_cfg_fp8_single = {**src_cfg_fp8, "num_hidden_layers": 1}
+    unit_fp8 = topo_fp8.units[1]  # model.layers.0
+    topo_fp8_single = ModelTopology(
+        model_type=topo_fp8.model_type,
+        num_layers=1,
+        num_kv_heads=topo_fp8.num_kv_heads,
+        head_dim=topo_fp8.head_dim,
+        hidden_size=topo_fp8.hidden_size,
+        is_mla=topo_fp8.is_mla,
+        tie_word_embeddings=False,
+        units=[unit_fp8],
+    )
+    dec_reg = DecoderRegistry()
+    loader_fp8 = LazyShardLoader(tiny_moe_fp8_dir, topo_fp8, dec_reg)
+    raw_fp8 = loader_fp8.load_unit_tensors(unit_fp8, decode=False)
+
+    q_key = "model.layers.0.self_attn.q_proj.weight"
+    q_stem = "model.layers.0.self_attn.q_proj"
+    expected_fp8_bf16 = dec_reg.get("block_fp8").decode(
+        raw_fp8[q_key], raw_fp8[f"{q_stem}.weight_scale_inv"], None, {"target_dtype": torch.bfloat16}
+    )
 
     # Case A: preserve_source -> keeps weight_scale_inv verbatim and records in ignore / manifest
-    raw_weights = loader.load_unit_tensors(unit, decode=False)
+    raw_unit_result_keep = QuantizedUnitResult(
+        unit_name=unit_fp8.name,
+        tensors=dict(raw_fp8),
+        config_groups=[
+            {
+                "group_name": f"{unit_fp8.name}:group_0",
+                "targets": [q_stem],
+                "format": "dense",
+                "weights": {"ignore": True},
+                "ignore_mode": "preserve_source",
+            }
+        ],
+        ignore_mode="preserve_source",
+    )
+    tensors_keep, meta_keep = format_unit_tensors(raw_unit_result_keep)
+    assert tensors_keep[q_key].dtype == torch.float8_e4m3fn
+    assert f"{q_stem}.weight_scale_inv" in tensors_keep
+
     recipe_keep = Recipe(
         model_path=str(tiny_moe_fp8_dir),
         output_dir=str(tmp_path / "out_keep"),
         ignore_mode="preserve_source",
-        overrides=[
-            OverrideRule(
-                pattern="*self_attn.q_proj*",
-                scheme=QuantScheme(ignore=True),
-                ignore_mode="preserve_source",
-            )
-        ],
+        overrides=[OverrideRule(pattern="*self_attn.q_proj*", scheme=QuantScheme(ignore=True), ignore_mode="preserve_source")],
     )
-    cfg_keep = {
-        "default": resolve_unit_config(recipe_keep, unit.name, unit.name),
-        "model.layers.0.self_attn.q_proj": resolve_unit_config(
-            recipe_keep, unit.name, "model.layers.0.self_attn.q_proj"
-        ),
-    }
-    res_keep = backend.quantize_unit(unit, raw_weights, None, cfg_keep, DistContext())
-    tensors_keep, meta_keep = format_unit_tensors(res_keep)
-    assert "model.layers.0.self_attn.q_proj.weight" in tensors_keep
-    assert tensors_keep["model.layers.0.self_attn.q_proj.weight"].dtype == torch.float8_e4m3fn
-    assert "model.layers.0.self_attn.q_proj.weight_scale_inv" in tensors_keep
-
     out_keep = tmp_path / "out_keep"
-    exp_keep = ShardExporter(out_keep, src_cfg)
-    exp_keep.write_unit_shard(unit.name, tensors_keep, meta_keep)
-    exp_keep.finalize(recipe_keep, topo)
+    exp_keep = ShardExporter(out_keep, src_cfg_fp8_single)
+    exp_keep.write_unit_shard(unit_fp8.name, tensors_keep, meta_keep)
+    exp_keep.finalize(recipe_keep, topo_fp8_single)
 
-    assert validate_checkpoint(out_keep).ok is True
+    rep_keep = validate_checkpoint(out_keep)
+    assert rep_keep.ok is True, f"Expected valid preserve_source checkpoint, got errors: {rep_keep.errors}"
     keep_cfg = json.loads((out_keep / "config.json").read_text(encoding="utf-8"))
-    assert "model.layers.0.self_attn.q_proj" in keep_cfg["quantization_config"]["ignore"]
+    assert q_stem in keep_cfg["quantization_config"]["ignore"]
     keep_manifest = json.loads((out_keep / "quantools_manifest.json").read_text(encoding="utf-8"))
-    assert any(rec["target"] == "model.layers.0.self_attn.q_proj" and rec["ignore_mode"] == "preserve_source" for rec in keep_manifest["ignore_records"])
+    assert any(
+        rec["target"] == q_stem and rec["ignore_mode"] == "preserve_source"
+        for rec in keep_manifest["ignore_records"]
+    )
 
-    # Case B: upcast_bf16 -> clean BF16 weight with NO stale weight_scale_inv
+    # Case B: raw Block-FP8 -> format_unit_tensors with ignore_mode="upcast_bf16" decodes via BlockFP8Decoder
+    raw_unit_result_upcast = QuantizedUnitResult(
+        unit_name=unit_fp8.name,
+        tensors=dict(raw_fp8),
+        config_groups=[
+            {
+                "group_name": f"{unit_fp8.name}:group_0",
+                "targets": [q_stem],
+                "format": "dense",
+                "weights": {"ignore": True},
+                "ignore_mode": "upcast_bf16",
+            }
+        ],
+        ignore_mode="upcast_bf16",
+    )
+    tensors_upcast, meta_upcast = format_unit_tensors(raw_unit_result_upcast)
+    assert tensors_upcast[q_key].dtype == torch.bfloat16
+    assert f"{q_stem}.weight_scale_inv" not in tensors_upcast
+    assert torch.allclose(tensors_upcast[q_key].float(), expected_fp8_bf16.float(), atol=1e-4, rtol=1e-4)
+
     recipe_upcast = Recipe(
         model_path=str(tiny_moe_fp8_dir),
         output_dir=str(tmp_path / "out_upcast"),
         ignore_mode="upcast_bf16",
-        overrides=[
-            OverrideRule(
-                pattern="*self_attn.q_proj*",
-                scheme=QuantScheme(ignore=True),
-                ignore_mode="upcast_bf16",
-            )
-        ],
+        overrides=[OverrideRule(pattern="*self_attn.q_proj*", scheme=QuantScheme(ignore=True), ignore_mode="upcast_bf16")],
     )
-    cfg_upcast = {
-        "default": resolve_unit_config(recipe_upcast, unit.name, unit.name),
-        "model.layers.0.self_attn.q_proj": resolve_unit_config(
-            recipe_upcast, unit.name, "model.layers.0.self_attn.q_proj"
-        ),
-    }
-    # Even if raw_weights (including weight_scale_inv) are fed with upcast_bf16, exporter must write clean BF16 with no stale weight_scale_inv
-    res_upcast = backend.quantize_unit(unit, raw_weights, None, cfg_upcast, DistContext())
-    tensors_upcast, meta_upcast = format_unit_tensors(res_upcast)
-    assert tensors_upcast["model.layers.0.self_attn.q_proj.weight"].dtype == torch.bfloat16
-    assert "model.layers.0.self_attn.q_proj.weight_scale_inv" not in tensors_upcast
-
     out_upcast = tmp_path / "out_upcast"
-    exp_upcast = ShardExporter(out_upcast, src_cfg)
-    exp_upcast.write_unit_shard(unit.name, tensors_upcast, meta_upcast)
-    exp_upcast.finalize(recipe_upcast, topo)
+    exp_upcast = ShardExporter(out_upcast, src_cfg_fp8_single)
+    exp_upcast.write_unit_shard(unit_fp8.name, tensors_upcast, meta_upcast)
+    exp_upcast.finalize(recipe_upcast, topo_fp8_single)
 
-    assert validate_checkpoint(out_upcast).ok is True
+    rep_up = validate_checkpoint(out_upcast)
+    assert rep_up.ok is True, f"Expected valid upcast_bf16 checkpoint, got errors: {rep_up.errors}"
     up_index = json.loads((out_upcast / "model.safetensors.index.json").read_text(encoding="utf-8"))
-    assert "model.layers.0.self_attn.q_proj.weight_scale_inv" not in up_index["weight_map"]
-    shard_up = out_upcast / up_index["weight_map"]["model.layers.0.self_attn.q_proj.weight"]
+    assert f"{q_stem}.weight_scale_inv" not in up_index["weight_map"]
+    shard_up = out_upcast / up_index["weight_map"][q_key]
     with safe_open(shard_up, framework="pt", device="cpu") as f:
-        assert "model.layers.0.self_attn.q_proj.weight_scale_inv" not in f.keys()
-        assert f.get_tensor("model.layers.0.self_attn.q_proj.weight").dtype == torch.bfloat16
+        assert f"{q_stem}.weight_scale_inv" not in f.keys()
+        assert f.get_tensor(q_key).dtype == torch.bfloat16
+
+    # Case C: raw native FP4 (uint8 packed + weight_scale AND int32 weight_packed + weight_shape + weight_scale) -> upcast_bf16
+    topo_fp4 = parse_topology(tiny_moe_fp4_dir)
+    loader_fp4 = LazyShardLoader(tiny_moe_fp4_dir, topo_fp4, dec_reg)
+    unit_fp4 = topo_fp4.units[1]
+    raw_fp4 = loader_fp4.load_unit_tensors(unit_fp4, decode=False)
+    expected_fp4_bf16 = dec_reg.get("kimi_fp4").decode(
+        raw_fp4[q_key], raw_fp4[f"{q_stem}.weight_scale"], None, {"target_dtype": torch.bfloat16, "group_size": 32}
+    )
+
+    # Subcase C1: uint8 packed + weight_scale
+    res_fp4_u8 = QuantizedUnitResult(
+        unit_name=unit_fp4.name,
+        tensors={
+            q_key: raw_fp4[q_key],
+            f"{q_stem}.weight_scale": raw_fp4[f"{q_stem}.weight_scale"],
+        },
+        config_groups=[
+            {
+                "group_name": f"{unit_fp4.name}:group_0",
+                "targets": [q_stem],
+                "format": "dense",
+                "weights": {"ignore": True},
+                "ignore_mode": "upcast_bf16",
+            }
+        ],
+        ignore_mode="upcast_bf16",
+    )
+    t_fp4_u8, _ = format_unit_tensors(res_fp4_u8)
+    assert t_fp4_u8[q_key].dtype == torch.bfloat16
+    assert f"{q_stem}.weight_scale" not in t_fp4_u8
+    assert torch.allclose(t_fp4_u8[q_key].float(), expected_fp4_bf16.float(), atol=1e-4, rtol=1e-4)
+
+    # Subcase C2: int32 weight_packed + weight_shape + weight_scale
+    codes_u8 = torch.stack(
+        (raw_fp4[q_key] & 0x0F, (raw_fp4[q_key] >> 4) & 0x0F), dim=-1
+    ).reshape(128, 128)
+    wp_int32, ws_int64 = pack_int4_to_int32(codes_u8, signed=False)
+    res_fp4_i32 = QuantizedUnitResult(
+        unit_name=unit_fp4.name,
+        tensors={
+            f"{q_stem}.weight_packed": wp_int32,
+            f"{q_stem}.weight_shape": ws_int64,
+            f"{q_stem}.weight_scale": raw_fp4[f"{q_stem}.weight_scale"],
+        },
+        config_groups=[
+            {
+                "group_name": f"{unit_fp4.name}:group_0",
+                "targets": [q_stem],
+                "format": "dense",
+                "weights": {"ignore": True},
+                "ignore_mode": "upcast_bf16",
+            }
+        ],
+        ignore_mode="upcast_bf16",
+    )
+    t_fp4_i32, _ = format_unit_tensors(res_fp4_i32)
+    assert t_fp4_i32[q_key].dtype == torch.bfloat16
+    assert f"{q_stem}.weight_packed" not in t_fp4_i32
+    assert f"{q_stem}.weight_shape" not in t_fp4_i32
+    assert f"{q_stem}.weight_scale" not in t_fp4_i32
+    assert torch.allclose(t_fp4_i32[q_key].float(), expected_fp4_bf16.float(), atol=1e-4, rtol=1e-4)
 
 
 def test_validator_catches_nan_bad_kv_shape_and_overlapping_groups(tmp_path: Path) -> None:
@@ -577,6 +705,117 @@ def test_validator_catches_dynamic_kv_static_tensor_missing_shard_and_dangling_o
     assert "unit_1_missing.safetensors" in joined
     assert "k_scale" in joined
     assert "lm_head.input_rotation" in joined
+
+
+def test_exporter_missing_units_and_validator_structural_integrity_checks(tmp_path: Path) -> None:
+    # 1. ShardExporter.finalize rejects missing topology units unless allow_partial=True
+    u0 = LayerUnit(index=0, name="model.layers.0", kind="decoder")
+    u1 = LayerUnit(index=1, name="model.layers.1", kind="decoder")
+    topo2 = ModelTopology(
+        model_type="tiny",
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=8,
+        hidden_size=16,
+        is_mla=False,
+        tie_word_embeddings=False,
+        units=[u0, u1],
+    )
+    recipe = Recipe(model_path=str(tmp_path / "src"), output_dir=str(tmp_path / "partial_ckpt"))
+    src_cfg = {"model_type": "tiny", "hidden_size": 16, "num_hidden_layers": 2}
+    exp = ShardExporter(tmp_path / "partial_ckpt", src_cfg)
+    exp.write_unit_shard(
+        u0.name,
+        {
+            "model.layers.0.self_attn.q_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
+            "model.layers.0.mlp.gate.weight": torch.zeros((4, 16), dtype=torch.bfloat16),
+        },
+        {
+            "config_groups": {
+                "g0": {"targets": ["model.layers.0.self_attn.q_proj"], "format": "dense"},
+                "g1": {"targets": ["model.layers.0.mlp.gate"], "format": "dense"},
+            }
+        },
+    )
+    with pytest.raises(ValueError, match="model.layers.1"):
+        exp.finalize(recipe, topo2)
+    exp.finalize(recipe, topo2, allow_partial=True)
+
+    # 2. Validator catches: unindexed shard keys, dangling ignore entries, missing decoder layers, prefix overlap
+    ckpt = tmp_path / "bad_struct"
+    shards = ckpt / "shards"
+    shards.mkdir(parents=True)
+    shard_rel = "shards/unit_model.layers.0.safetensors"
+    save_file(
+        {
+            "model.layers.0.self_attn.q_proj.weight": torch.ones((8, 8), dtype=torch.int8),
+            "model.layers.0.self_attn.q_proj.weight_scale": torch.ones((8, 1), dtype=torch.float32),
+            "model.layers.0.mlp.gate.weight": torch.ones((4, 8), dtype=torch.bfloat16),
+            "model.layers.0.mlp.gate_proj.weight": torch.ones((8, 8), dtype=torch.bfloat16),
+            "model.layers.0.unindexed_stray.weight": torch.ones((4, 4), dtype=torch.bfloat16),
+        },
+        ckpt / shard_rel,
+    )
+    (ckpt / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 128},
+                "weight_map": {
+                    "model.layers.0.self_attn.q_proj.weight": shard_rel,
+                    "model.layers.0.self_attn.q_proj.weight_scale": shard_rel,
+                    "model.layers.0.mlp.gate.weight": shard_rel,
+                    "model.layers.0.mlp.gate_proj.weight": shard_rel,
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny",
+                "hidden_size": 8,
+                "num_hidden_layers": 2,  # layer 1 missing!
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "config_groups": {
+                        "g_attn0": {"targets": ["model.layers.0.self_attn"], "format": "int-quantized"},
+                        "g_qproj": {"targets": ["model.layers.0.self_attn.q_proj"], "format": "int-quantized"},
+                        "g_gate": {"targets": ["model.layers.0.mlp.gate"], "format": "dense"},
+                        "g_gate_proj": {"targets": ["model.layers.0.mlp.gate_proj"], "format": "dense"},
+                    },
+                    "ignore": ["model.layers.0.mlp.gate", "model.layers.99.nonexistent"],
+                    "kv_cache_scheme": None,
+                    "quantools_transforms": [],
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    rep = validate_checkpoint(ckpt)
+    assert rep.ok is False
+    err_text = "\n".join(rep.errors)
+    assert "unindexed_stray.weight" in err_text
+    assert "model.layers.99.nonexistent" in err_text
+    assert "layers.1" in err_text
+    assert "model.layers.0.self_attn" in err_text and "model.layers.0.self_attn.q_proj" in err_text
+    # gate vs gate_proj must NOT trigger a false-positive prefix overlap
+    assert "gate_proj" not in err_text
+
+    # Also verify reverse-order prefix overlap (child before parent) is caught in exporter
+    with pytest.raises(ValueError, match="self_attn"):
+        format_unit_tensors(
+            QuantizedUnitResult(
+                unit_name="model.layers.0",
+                tensors={},
+                config_groups=[
+                    {"group_name": "g_child", "targets": ["model.layers.0.self_attn.q_proj"], "format": "dense"},
+                    {"group_name": "g_parent", "targets": ["model.layers.0.self_attn"], "format": "dense"},
+                ],
+            )
+        )
 
 
 def test_qat_protocols_contract_with_recipe_and_quantized_unit_result() -> None:

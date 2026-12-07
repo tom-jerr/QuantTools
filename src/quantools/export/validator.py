@@ -9,6 +9,8 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from quantools.export.packer import TargetOverlapIndex
+
 _VALID_GROUP_FORMATS = frozenset({"pack-quantized", "int-quantized", "float-quantized", "dense"})
 _KV_TENSOR_SUFFIXES = (
     ".k_scale",
@@ -162,9 +164,15 @@ class CheckpointValidator:
                 continue
             with safe_open(shard_path, framework="pt", device="cpu") as f:
                 present_keys = set(f.keys())
+                indexed_keys = set(keys_by_shard[shard_rel])
                 for expected_key in keys_by_shard[shard_rel]:
                     if expected_key not in present_keys:
                         errors.append(f"Missing tensor key {expected_key!r} in shard {shard_rel}")
+                unindexed_keys = sorted(present_keys - indexed_keys)
+                if unindexed_keys:
+                    errors.append(
+                        f"Unindexed tensor(s) {unindexed_keys} found in shard {shard_rel} but missing from weight_map"
+                    )
                 for key in sorted(present_keys):
                     tensor = f.get_tensor(key)
                     tensor_shapes[key] = tuple(int(d) for d in tensor.shape)
@@ -216,8 +224,25 @@ class CheckpointValidator:
             group_items = []
 
         ignore_list = qcfg.get("ignore") or []
-        ignore_set = set(ignore_list)
-        seen_targets: dict[str, str] = {}
+        ignore_set = {str(x) for x in ignore_list}
+        for ign in ignore_list:
+            ign_str = str(ign)
+            has_exact = ign_str in weight_map
+            has_prefix = any(k.startswith(f"{ign_str}.") for k in weight_map)
+            if not has_exact and not has_prefix:
+                errors.append(f"Dangling ignore target {ign_str!r} has no matching tensors in weight_map")
+
+        num_hidden_layers = config.get("num_hidden_layers")
+        if isinstance(num_hidden_layers, int) and not isinstance(num_hidden_layers, bool) and num_hidden_layers > 0:
+            for layer_idx in range(num_hidden_layers):
+                token = f"layers.{layer_idx}."
+                if not any(k.startswith(token) or f".{token}" in k for k in weight_map):
+                    errors.append(
+                        f"Missing decoder layer {layer_idx} (no tensors matching '{token}' in weight_map "
+                        f"for num_hidden_layers={num_hidden_layers})"
+                    )
+
+        overlap_idx = TargetOverlapIndex()
 
         for gname, gspec in group_items:
             if not isinstance(gspec, dict):
@@ -229,18 +254,28 @@ class CheckpointValidator:
 
             targets = gspec.get("targets") or []
             for target in targets:
-                if target in seen_targets:
+                conflict = overlap_idx.find_overlap(target)
+                if conflict is not None:
+                    prev_target, prev_group = conflict
                     errors.append(
                         f"Overlapping target {target!r} in config_groups: "
-                        f"claimed by both {seen_targets[target]!r} and {gname!r}"
+                        f"conflicts with {prev_target!r} in {prev_group!r} (new group {gname!r})"
                     )
                 else:
-                    seen_targets[target] = gname
+                    overlap_idx.add(target, gname)
 
-                if target in ignore_set and fmt != "dense":
+                ign_conflict = next(
+                    (
+                        ign
+                        for ign in ignore_set
+                        if target == ign or target.startswith(f"{ign}.") or ign.startswith(f"{target}.")
+                    ),
+                    None,
+                )
+                if ign_conflict is not None and fmt != "dense":
                     errors.append(
-                        f"Conflicting config: ignored target {target!r} is also assigned "
-                        f"quantized format {fmt!r} in group {gname!r}"
+                        f"Conflicting config: ignored target {ign_conflict!r} overlaps with "
+                        f"quantized target {target!r} (format {fmt!r}) in group {gname!r}"
                     )
 
                 if fmt == "dense" and f"{target}.weight_scale_inv" in weight_map:

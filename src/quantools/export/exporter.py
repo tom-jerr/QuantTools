@@ -11,6 +11,7 @@ from typing import Any
 import torch
 from safetensors.torch import save_file
 
+from quantools.export.packer import TargetOverlapIndex
 from quantools.schema.recipe import Recipe
 from quantools.topology.adapter import ModelTopology
 
@@ -194,6 +195,7 @@ class ShardExporter:
         topology: ModelTopology,
         passthrough_tensors: dict[str, torch.Tensor] | None = None,
         warnings: list[str] | None = None,
+        allow_partial: bool = False,
     ) -> Path:
         """O(1)-merge shard metadata into index, config.json, and quantools_manifest.json."""
         manifest_path = self.output_dir / "quantools_manifest.json"
@@ -201,11 +203,19 @@ class ShardExporter:
             check_hotswap_compatibility(manifest_path, recipe)
 
         ordered_metas = self._collect_ordered_metas(topology)
+        if not allow_partial:
+            present_units = {str(m["unit_name"]) for m in ordered_metas}
+            missing_units = [u.name for u in topology.units if u.name not in present_units]
+            if missing_units:
+                raise ValueError(
+                    f"Missing unit shards for topology units {missing_units}; "
+                    "write all units or pass allow_partial=True."
+                )
 
         weight_map: dict[str, str] = {}
         total_size = 0
         merged_groups: dict[str, dict[str, Any]] = {}
-        seen_group_targets: dict[str, str] = {}
+        overlap_idx = TargetOverlapIndex()
         merged_ignore: list[str] = []
         merged_ignore_records: list[dict[str, Any]] = []
         kv_by_unit: dict[str, dict[str, Any]] = {}
@@ -240,12 +250,14 @@ class ShardExporter:
             for raw_gname, gspec in _normalize_unit_config_groups(uname, meta.get("config_groups")).items():
                 gname = raw_gname if raw_gname not in merged_groups else f"{uname}:{raw_gname}"
                 for target in gspec.get("targets", []):
-                    if target in seen_group_targets:
+                    conflict = overlap_idx.find_overlap(target)
+                    if conflict is not None:
+                        prev_target, prev_group = conflict
                         raise ValueError(
                             f"Overlapping target {target!r} across config_groups: "
-                            f"{seen_group_targets[target]!r} and {gname!r}"
+                            f"conflicts with {prev_target!r} in {prev_group!r} (new group {gname!r})"
                         )
-                    seen_group_targets[target] = gname
+                    overlap_idx.add(target, gname)
                 merged_groups[gname] = gspec
 
             for item in meta.get("ignore", []):

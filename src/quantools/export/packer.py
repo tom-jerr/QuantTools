@@ -6,7 +6,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from quantools.io.decoder import BlockFP8Decoder
+from quantools.io.decoder import BlockFP8Decoder, FP4Decoder
 from quantools.schema.types import QuantizedUnitResult
 
 _CANONICAL_FORMATS = frozenset({"pack-quantized", "int-quantized", "float-quantized", "dense"})
@@ -24,8 +24,38 @@ _STALE_SCALE_SUFFIXES = (
 _FLOAT_DENSE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
-def pack_int4_to_int32(qweight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack 4-bit integer/FP4 codes (8 values per int32 along dim=-1) into compressed-tensors layout."""
+class TargetOverlapIndex:
+    """O(depth) exact and dot-delimited hierarchical prefix overlap detector for module targets."""
+
+    def __init__(self) -> None:
+        self._claimed: dict[str, str] = {}
+        self._ancestors: dict[str, tuple[str, str]] = {}
+
+    def find_overlap(self, target: str) -> tuple[str, str] | None:
+        if target in self._claimed:
+            return target, self._claimed[target]
+        parts = target.split(".")
+        for end in range(1, len(parts)):
+            anc = ".".join(parts[:end])
+            if anc in self._claimed:
+                return anc, self._claimed[anc]
+        if target in self._ancestors:
+            return self._ancestors[target]
+        return None
+
+    def add(self, target: str, group_name: str) -> None:
+        self._claimed[target] = group_name
+        parts = target.split(".")
+        for end in range(1, len(parts)):
+            anc = ".".join(parts[:end])
+            self._ancestors.setdefault(anc, (target, group_name))
+
+
+def pack_int4_to_int32(
+    qweight: torch.Tensor,
+    signed: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack 4-bit codes (8/int32 along dim=-1) using +8 offset-binary if signed else raw [0, 15]."""
     if qweight.ndim < 1:
         raise ValueError(f"Expected tensor with at least 1 dimension, got shape {tuple(qweight.shape)}")
     if qweight.is_floating_point() or qweight.dtype == torch.bool:
@@ -42,16 +72,30 @@ def pack_int4_to_int32(qweight: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     q_i32 = qweight.detach().to(torch.int32)
     q_min = int(q_i32.min().item())
     q_max = int(q_i32.max().item())
-    if q_min < -8 or q_max > 15:
-        raise ValueError(
-            f"4-bit quantized values must be in [-8, 15], got range [{q_min}, {q_max}]"
-        )
+
+    if signed is None:
+        is_signed = qweight.dtype != torch.uint8 and not (q_min >= 0 and q_max > 7)
+    else:
+        is_signed = bool(signed)
+
+    if is_signed:
+        if q_min < -8 or q_max > 7:
+            raise ValueError(
+                f"Signed 4-bit quantized values must be in [-8, 7], got range [{q_min}, {q_max}]"
+            )
+        codes = (q_i32 + 8) & 0x0F
+    else:
+        if q_min < 0 or q_max > 15:
+            raise ValueError(
+                f"Unsigned 4-bit quantized values must be in [0, 15], got range [{q_min}, {q_max}]"
+            )
+        codes = q_i32 & 0x0F
 
     pad_cols = (8 - (in_features % 8)) % 8
     if pad_cols > 0:
-        q_i32 = F.pad(q_i32, (0, pad_cols), value=0)
+        codes = F.pad(codes, (0, pad_cols), value=0)
 
-    nibbles = (q_i32 & 0x0F).reshape(*orig_shape[:-1], -1, 8)
+    nibbles = codes.reshape(*orig_shape[:-1], -1, 8)
     packed = torch.zeros(nibbles.shape[:-1], dtype=torch.int32, device=qweight.device)
     for idx in range(8):
         packed = packed | (nibbles[..., idx] << (4 * idx))
@@ -64,7 +108,7 @@ def unpack_int32_to_int4(
     *,
     signed: bool = True,
 ) -> torch.Tensor:
-    """Unpack int32 8-nibble compressed-tensors weights back to int8 (signed) or uint8 (unsigned)."""
+    """Unpack int32 8-nibble compressed-tensors weights back to int8 (+8 offset-decoded) or uint8."""
     if weight_packed.dtype != torch.int32:
         raise TypeError(f"Expected weight_packed dtype int32, got {weight_packed.dtype}")
 
@@ -95,7 +139,7 @@ def unpack_int32_to_int4(
     )
     codes = codes[..., :in_features]
     if signed:
-        return torch.where(codes >= 8, codes - 16, codes).to(torch.int8)
+        return (codes - 8).to(torch.int8)
     return codes.to(torch.uint8)
 
 
@@ -136,27 +180,58 @@ def _strip_stale_quant_keys(stem: str, tensors: dict[str, torch.Tensor]) -> None
         tensors.pop(f"{stem}{suffix}", None)
 
 
-def _upcast_ignored_module_to_bf16(stem: str, tensors: dict[str, torch.Tensor]) -> None:
+def _upcast_ignored_module_to_bf16(
+    stem: str,
+    tensors: dict[str, torch.Tensor],
+    group_size: int | None = None,
+) -> None:
     w_key = f"{stem}.weight"
+    packed_key = f"{stem}.weight_packed"
+    shape_key = f"{stem}.weight_shape"
     scale_inv_key = f"{stem}.weight_scale_inv"
-    gscale_key = f"{stem}.weight_global_scale"
-    if w_key in tensors:
+    scale_key = f"{stem}.weight_scale"
+    gscale = tensors.get(f"{stem}.weight_global_scale")
+    if gscale is None:
+        gscale = tensors.get(f"{stem}.global_scale")
+
+    if packed_key in tensors:
+        fp4_meta: dict[str, Any] = {"target_dtype": torch.bfloat16}
+        if shape_key in tensors:
+            fp4_meta["weight_shape"] = tuple(int(d) for d in tensors[shape_key].tolist())
+        if group_size is not None:
+            fp4_meta["group_size"] = group_size
+        tensors[w_key] = FP4Decoder().decode(tensors[packed_key], tensors.get(scale_key), gscale, fp4_meta)
+    elif w_key in tensors:
         w = tensors[w_key]
         if w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and scale_inv_key in tensors:
             scale_inv = tensors[scale_inv_key]
-            meta: dict[str, Any] = {"target_dtype": torch.bfloat16}
+            fp8_meta: dict[str, Any] = {"target_dtype": torch.bfloat16}
             if w.ndim == 2 and scale_inv.ndim == 2:
                 m, n = w.shape
                 if tuple(scale_inv.shape) != (math.ceil(m / 128), math.ceil(n / 128)):
-                    meta["block_size"] = (math.ceil(m / scale_inv.shape[0]), math.ceil(n / scale_inv.shape[1]))
-            decoded = BlockFP8Decoder().decode(w, scale_inv, tensors.get(gscale_key), meta)
-            tensors[w_key] = decoded
+                    fp8_meta["block_size"] = (
+                        math.ceil(m / scale_inv.shape[0]),
+                        math.ceil(n / scale_inv.shape[1]),
+                    )
+            tensors[w_key] = BlockFP8Decoder().decode(w, scale_inv, gscale, fp8_meta)
+        elif w.dtype == torch.uint8 and scale_key in tensors:
+            fp4_meta = {"target_dtype": torch.bfloat16}
+            if shape_key in tensors:
+                fp4_meta["weight_shape"] = tuple(int(d) for d in tensors[shape_key].tolist())
+            if group_size is not None:
+                fp4_meta["group_size"] = group_size
+            tensors[w_key] = FP4Decoder().decode(w, tensors[scale_key], gscale, fp4_meta)
         elif w.dtype != torch.bfloat16:
             tensors[w_key] = w.to(torch.bfloat16)
     _strip_stale_quant_keys(stem, tensors)
 
 
-def _pack_module_weights(stem: str, tensors: dict[str, torch.Tensor]) -> None:
+def _pack_module_weights(
+    stem: str,
+    tensors: dict[str, torch.Tensor],
+    *,
+    signed: bool | None = None,
+) -> None:
     packed_key = f"{stem}.weight_packed"
     shape_key = f"{stem}.weight_shape"
     w_key = f"{stem}.weight"
@@ -168,7 +243,7 @@ def _pack_module_weights(stem: str, tensors: dict[str, torch.Tensor]) -> None:
         tensors.pop(w_key, None)
     elif w_key in tensors:
         qw = tensors.pop(w_key)
-        packed, w_shape = pack_int4_to_int32(qw)
+        packed, w_shape = pack_int4_to_int32(qw, signed=signed)
         tensors[packed_key] = packed
         tensors[shape_key] = w_shape
     # Never carry stale source Block-FP8 scale_inv into a re-quantized module.
@@ -178,7 +253,7 @@ def _pack_module_weights(stem: str, tensors: dict[str, torch.Tensor]) -> None:
 def format_unit_tensors(result: QuantizedUnitResult) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Pack unit tensors into compressed-tensors >= 0.9 layout and normalize per-unit metadata."""
     out_tensors: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in result.tensors.items()}
-    seen_targets: dict[str, str] = {}
+    overlap_idx = TargetOverlapIndex()
     formatted_groups: dict[str, dict[str, Any]] = {}
     ignore_targets: list[str] = []
     ignore_records: list[dict[str, Any]] = []
@@ -188,24 +263,28 @@ def format_unit_tensors(result: QuantizedUnitResult) -> tuple[dict[str, torch.Te
         group_name = str(group.pop("group_name", f"{result.unit_name}:group_{idx}"))
         targets = list(group.get("targets", []))
         for target in targets:
-            if target in seen_targets:
+            conflict = overlap_idx.find_overlap(target)
+            if conflict is not None:
+                prev_target, prev_group = conflict
                 raise ValueError(
                     f"Overlapping target {target!r} within unit {result.unit_name!r}: "
-                    f"in both {seen_targets[target]!r} and {group_name!r}"
+                    f"conflicts with {prev_target!r} in {prev_group!r} (new group {group_name!r})"
                 )
-            seen_targets[target] = group_name
+            overlap_idx.add(target, group_name)
 
         weights_cfg = group.get("weights")
         is_ignored = isinstance(weights_cfg, dict) and bool(weights_cfg.get("ignore", False))
 
         if is_ignored:
             eff_ignore_mode = str(group.get("ignore_mode") or result.ignore_mode or "preserve_source")
+            raw_gs = weights_cfg.get("group_size") if isinstance(weights_cfg, dict) else None
+            group_size = int(raw_gs) if raw_gs is not None else None
             keep_as_dense = True
             for stem in targets:
                 if stem not in ignore_targets:
                     ignore_targets.append(stem)
                 if eff_ignore_mode == "upcast_bf16":
-                    _upcast_ignored_module_to_bf16(stem, out_tensors)
+                    _upcast_ignored_module_to_bf16(stem, out_tensors, group_size=group_size)
                     ignore_records.append(
                         {
                             "target": stem,
@@ -241,8 +320,13 @@ def format_unit_tensors(result: QuantizedUnitResult) -> tuple[dict[str, torch.Te
         fmt = _infer_group_format(group)
         group["format"] = fmt
         if fmt == "pack-quantized":
+            pack_signed = (
+                bool(weights_cfg.get("type", "int") == "int" and weights_cfg.get("symmetric", True))
+                if isinstance(weights_cfg, dict)
+                else None
+            )
             for stem in targets:
-                _pack_module_weights(stem, out_tensors)
+                _pack_module_weights(stem, out_tensors, signed=pack_signed)
         elif fmt in ("int-quantized", "float-quantized"):
             for stem in targets:
                 out_tensors.pop(f"{stem}.weight_scale_inv", None)
