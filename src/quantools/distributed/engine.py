@@ -176,9 +176,11 @@ class LayerStreamingEngine:
         self.forward_mode = forward_mode
         self._unit_by_name = {u.name: u for u in topology.units}
 
-    def _can_bg_prefetch(self, prefetch: bool) -> bool:
+    def _can_bg_prefetch(self, prefetch: bool, direct_load: bool = False) -> bool:
         if not prefetch:
             return False
+        if direct_load:
+            return True
         # Never overlap background torch.distributed collectives with main-thread compute/collectives.
         if (
             self.dist_ctx.is_distributed
@@ -211,8 +213,23 @@ class LayerStreamingEngine:
         unit: LayerUnit,
         assigned_experts: list[int] | None,
         for_prefetch: bool,
+        direct_load: bool = False,
     ) -> dict[str, torch.Tensor]:
         with self.profiler.record(unit.name, "io_decode"):
+            if direct_load:
+                if loader is None:
+                    raise ValueError("LazyShardLoader is required when loading directly on this rank")
+                target_dev = (
+                    torch.device("cpu")
+                    if (for_prefetch and self.dist_ctx.device.type == "cuda")
+                    else self.dist_ctx.device
+                )
+                tensors = loader.load_unit_tensors(
+                    unit, expert_ids=assigned_experts, decode=True, device=target_dev
+                )
+                if for_prefetch and self.dist_ctx.device.type == "cuda":
+                    return {k: v.pin_memory() for k, v in tensors.items()}
+                return tensors
             if for_prefetch and self.dist_ctx.device.type == "cuda" and loader is not None:
                 tensors = loader.load_unit_tensors(
                     unit, expert_ids=assigned_experts, decode=True, device=torch.device("cpu")
@@ -238,15 +255,18 @@ class LayerStreamingEngine:
         split_experts: bool,
         prefetch: bool,
         expert_token_counts: dict[str, list[int]] | None = None,
+        direct_load: bool = False,
     ):
         if not units:
             return
 
-        use_bg = self._can_bg_prefetch(prefetch) and len(units) > 1
+        use_bg = self._can_bg_prefetch(prefetch, direct_load=direct_load) and len(units) > 1
         if not use_bg:
             for unit in units:
                 assigned = self._assigned_experts_for(unit, split_experts, expert_token_counts)
-                weights = self._fetch_host_or_device(loader, unit, assigned, for_prefetch=False)
+                weights = self._fetch_host_or_device(
+                    loader, unit, assigned, for_prefetch=False, direct_load=direct_load
+                )
                 yield unit, weights
                 weights.clear()
                 del weights
@@ -256,7 +276,7 @@ class LayerStreamingEngine:
             first_unit = units[0]
             first_assigned = self._assigned_experts_for(first_unit, split_experts, expert_token_counts)
             pending: Future[dict[str, torch.Tensor]] | None = pool.submit(
-                self._fetch_host_or_device, loader, first_unit, first_assigned, True
+                self._fetch_host_or_device, loader, first_unit, first_assigned, True, direct_load
             )
             for idx, unit in enumerate(units):
                 assert pending is not None
@@ -266,7 +286,7 @@ class LayerStreamingEngine:
                     nxt = units[idx + 1]
                     nxt_assigned = self._assigned_experts_for(nxt, split_experts, expert_token_counts)
                     pending = pool.submit(
-                        self._fetch_host_or_device, loader, nxt, nxt_assigned, True
+                        self._fetch_host_or_device, loader, nxt, nxt_assigned, True, direct_load
                     )
                 weights = self._move_weights_to_device(host_or_dev_weights)
                 if weights is not host_or_dev_weights:
@@ -305,13 +325,19 @@ class LayerStreamingEngine:
         split_experts: bool,
         prefetch: bool,
         expert_token_counts: dict[str, list[int]] | None = None,
+        direct_load: bool = False,
     ) -> tuple[ActivationBatch, dict[str, Any]]:
         results: dict[str, Any] = {}
         current_batch = initial_batch
         has_propagated = False
 
         for unit, weights in self._iter_fetched_units(
-            loader, units, split_experts=split_experts, prefetch=prefetch, expert_token_counts=expert_token_counts
+            loader,
+            units,
+            split_experts=split_experts,
+            prefetch=prefetch,
+            expert_token_counts=expert_token_counts,
+            direct_load=direct_load,
         ):
             unit_input = self._resolve_unit_input(
                 unit.name, current_batch, error_propagation=error_propagation, has_propagated=has_propagated
@@ -371,8 +397,11 @@ class LayerStreamingEngine:
                     prefetch=prefetch,
                 )
             else:
-                # In rank0_scatter_gather PP, rank 0 executes stage 0 first, then feeds weights to stages > 0.
+                # In rank0_scatter_gather PP, rank 0 loads stage 0 directly (no global collectives)
+                # and executes stage 0 first, then feeds weights to stages > 0.
                 if rank == 0:
+                    if loader is None:
+                        raise ValueError("Rank 0 requires a LazyShardLoader in rank0_scatter_gather mode")
                     current_batch, local_results = self._run_sequence(
                         loader,
                         stage_units,
@@ -380,7 +409,8 @@ class LayerStreamingEngine:
                         unit_fn,
                         error_propagation=error_propagation,
                         split_experts=False,
-                        prefetch=False,
+                        prefetch=prefetch,
+                        direct_load=True,
                     )
                 else:
                     has_propagated = False
@@ -473,10 +503,13 @@ class LayerStreamingEngine:
         )
         return results
 
-    def _sync_missing_cached_batches(self, unit_names: list[str], my_names: list[str]) -> dict[str, ActivationBatch]:
+    def _sync_missing_cached_batches(self, unit_names: list[str], my_names: list[str]) -> None:
         device = self.dist_ctx.device
         if not self.dist_ctx.is_distributed or self.dist_ctx.world_size == 1:
-            return {name: self.cache.get(name, device) for name in my_names}
+            for name in my_names:
+                if name not in self.cache:
+                    raise KeyError(f"Cached activation not found for unit {name!r}")
+            return
 
         rank = self.dist_ctx.rank
         world_size = self.dist_ctx.world_size
@@ -491,9 +524,6 @@ class LayerStreamingEngine:
                 owner_map.setdefault(name, r)
 
         all_assigned = [partition_layers(unit_names, world_size, r) for r in range(world_size)]
-        batches: dict[str, ActivationBatch] = {
-            name: self.cache.get(name, device) for name in my_names if name in self.cache
-        }
 
         for r in range(world_size):
             for name in all_assigned[r]:
@@ -506,11 +536,12 @@ class LayerStreamingEngine:
                     batch = self.cache.get(name, device)
                     with self.profiler.record(name, "comm"):
                         _send_activation_batch(batch, dst=r, device=device)
+                    del batch
                 elif rank == r:
                     with self.profiler.record(name, "comm"):
-                        batches[name] = _recv_activation_batch(src=src_rank, device=device)
-
-        return batches
+                        recv_batch = _recv_activation_batch(src=src_rank, device=device)
+                    self.cache.put(name, recv_batch)
+                    del recv_batch
 
     def run_layer_parallel(
         self,
@@ -531,7 +562,7 @@ class LayerStreamingEngine:
         device = self.dist_ctx.device
         my_names = partition_layers(unit_names, world_size, rank)
         my_units = [self._unit_by_name[name] for name in my_names]
-        cached_batches = self._sync_missing_cached_batches(unit_names, my_names)
+        self._sync_missing_cached_batches(unit_names, my_names)
 
         local_results: dict[str, Any] = {}
         if (
@@ -542,8 +573,10 @@ class LayerStreamingEngine:
             for unit, weights in self._iter_fetched_units(
                 loader, my_units, split_experts=False, prefetch=prefetch
             ):
+                batch = self.cache.get(unit.name, device)
                 with self.profiler.record(unit.name, "compute"):
-                    local_results[unit.name] = worker_fn(unit, weights, cached_batches[unit.name])
+                    local_results[unit.name] = worker_fn(unit, weights, batch)
+                del batch
         else:
             if rank == 0 and loader is None:
                 raise ValueError("Rank 0 requires a LazyShardLoader in rank0_scatter_gather mode")
@@ -583,10 +616,10 @@ class LayerStreamingEngine:
                         my_weights = _recv_tensor_dict(src=0, device=device)
 
                 if my_unit is not None and my_weights is not None:
+                    batch = self.cache.get(my_unit.name, device)
                     with self.profiler.record(my_unit.name, "compute"):
-                        local_results[my_unit.name] = worker_fn(
-                            my_unit, my_weights, cached_batches[my_unit.name]
-                        )
+                        local_results[my_unit.name] = worker_fn(my_unit, my_weights, batch)
+                    del batch
                     my_weights.clear()
                     del my_weights
 

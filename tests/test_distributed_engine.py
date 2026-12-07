@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 import json
 import socket
 from pathlib import Path
@@ -213,6 +214,40 @@ def test_layer_streaming_error_propagation_vs_cached_fp(tiny_moe_bf16_dir: Path,
     loaded_prof = json.loads(prof_path.read_text(encoding="utf-8"))
     assert loaded_prof == summary
 
+    # 6. run_layer_parallel loads cached activations lazily one unit at a time (never all upfront)
+    events: list[str] = []
+    orig_get = cache.get
+
+    def _spied_get(unit_name: str, device: torch.device) -> ActivationBatch:
+        events.append(f"get:{unit_name}")
+        return orig_get(unit_name, device)
+
+    cache.get = _spied_get  # type: ignore[method-assign]
+    lp_res = engine.run_layer_parallel(
+        loader,
+        ["model.layers.0", "model.layers.1", "model.layers.2", "model.layers.3"],
+        lambda u, w, b: (
+            events.append(f"work:{u.name}"),
+            float(b.hidden_states.abs().mean().item()),
+        )[1],
+    )
+    assert events == [
+        "get:model.layers.0",
+        "work:model.layers.0",
+        "get:model.layers.1",
+        "work:model.layers.1",
+        "get:model.layers.2",
+        "work:model.layers.2",
+        "get:model.layers.3",
+        "work:model.layers.3",
+    ]
+    assert set(lp_res.keys()) == {
+        "model.layers.0",
+        "model.layers.1",
+        "model.layers.2",
+        "model.layers.3",
+    }
+
 
 def _distributed_engine_worker(
     rank: int,
@@ -226,6 +261,7 @@ def _distributed_engine_worker(
         init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=world_size,
+        timeout=timedelta(seconds=30),
     )
     try:
         dist_ctx = init_dist_context(backend="gloo")
@@ -320,7 +356,8 @@ def _distributed_engine_worker(
         for uname in expected_stage:
             assert pp_res[uname] == rank
 
-        # Verify run_layer_parallel syncs missing cached batches across ranks when only rank 0 holds gpu_stream cache
+        # Verify run_layer_parallel syncs missing cached batches into self.cache (not all held in VRAM)
+        # when only rank 0 holds gpu_stream cache
         r0_cache = ActivationCache(mode="gpu_stream", cache_dir=None, dtype=torch.bfloat16)
         if rank == 0:
             for lname in decoder_names:
@@ -339,6 +376,64 @@ def _distributed_engine_worker(
             lambda u, w, b: float(b.hidden_states.sum().item()),
         )
         assert synced_res == {lname: 1.0 * 3 * 128 for lname in decoder_names}
+        for lname in expected_local:
+            assert lname in r0_cache
+
+        # Verify forward_mode="pp" under rank0_scatter_gather (rank 1 gets loader=None)
+        sg_pp_cache = ActivationCache(mode="gpu_stream", cache_dir=None, dtype=torch.bfloat16)
+        sg_pp_engine = LayerStreamingEngine(
+            topology=topo,
+            transport=StorageTransport(mode="rank0_scatter_gather", dist_ctx=dist_ctx),
+            cache=sg_pp_cache,
+            profiler=StageProfiler(),
+            dist_ctx=dist_ctx,
+            forward_mode="pp",
+        )
+        sg_pp_local_units: list[str] = []
+
+        def _sg_pp_fn(unit: LayerUnit, weights: dict[str, torch.Tensor], batch: ActivationBatch):
+            sg_pp_local_units.append(unit.name)
+            if unit.kind == "embed":
+                out = weights["model.embed_tokens.weight"][batch.hidden_states]
+                return ActivationBatch(hidden_states=out), float(out.float().sum().item())
+            if unit.kind == "decoder":
+                assert len([k for k in weights if ".mlp.experts." in k and k.endswith(".gate_proj.weight")]) == 4
+                out = batch.hidden_states @ weights[f"{unit.name}.self_attn.q_proj.weight"].t()
+                return ActivationBatch(hidden_states=out), float(out.float().sum().item())
+            if unit.kind == "final_norm":
+                out = batch.hidden_states * weights["model.norm.weight"]
+                return ActivationBatch(hidden_states=out), float(out.float().sum().item())
+            out = batch.hidden_states @ weights["lm_head.weight"].t()
+            return ActivationBatch(hidden_states=out), float(out.float().sum().item())
+
+        sg_pp_res = sg_pp_engine.run_streaming_pass(
+            loader if rank == 0 else None,
+            calib_tokens,
+            _sg_pp_fn,
+            error_propagation=True,
+        )
+        assert sg_pp_local_units == expected_stage
+        assert set(sg_pp_res.keys()) == {u.name for u in topo.units}
+
+        # Verify rank0_scatter_gather PP activation chain matches single-rank sequential output
+        if rank == 0:
+            ref_engine = LayerStreamingEngine(
+                topology=topo,
+                transport=StorageTransport(mode="shared_posix", dist_ctx=DistContext()),
+                cache=ActivationCache(mode="gpu_stream", cache_dir=None, dtype=torch.bfloat16),
+                profiler=StageProfiler(),
+                dist_ctx=DistContext(),
+                forward_mode="layer_stream",
+            )
+            ref_res = ref_engine.run_streaming_pass(
+                loader,
+                calib_tokens,
+                _sg_pp_fn,
+                error_propagation=True,
+                prefetch=False,
+            )
+            for uname in ref_res:
+                assert sg_pp_res[uname] == pytest.approx(ref_res[uname], rel=1e-5, abs=1e-5)
     finally:
         dist.destroy_process_group()
 
