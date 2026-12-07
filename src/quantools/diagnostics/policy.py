@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from quantools.diagnostics.sensitivity import DiagnosticReport
 from quantools.schema.recipe import (
+    KVCacheConfig,
     OverrideRule,
     QuantScheme,
     Recipe,
@@ -67,12 +68,55 @@ def _has_package(pkg_name: str) -> bool:
     return importlib.util.find_spec(pkg_name) is not None
 
 
+def _merge_override_rules(existing: OverrideRule, incoming: OverrideRule) -> OverrideRule:
+    merged_scheme = existing.scheme
+    if incoming.scheme is not None:
+        if existing.scheme is None:
+            merged_scheme = incoming.scheme
+        else:
+            s_data = existing.scheme.model_dump()
+            patch = incoming.scheme.model_dump(exclude_unset=True)
+            if "extra" in patch and isinstance(s_data.get("extra"), dict):
+                merged_extra = dict(s_data["extra"])
+                merged_extra.update(patch.pop("extra"))
+                s_data["extra"] = merged_extra
+            s_data.update(patch)
+            merged_scheme = QuantScheme.model_validate(s_data)
+
+    merged_transform = existing.transform
+    if incoming.transform is not None:
+        if existing.transform is None:
+            merged_transform = incoming.transform
+        else:
+            t_data = existing.transform.model_dump()
+            t_data.update(incoming.transform.model_dump(exclude_unset=True))
+            merged_transform = TransformConfig.model_validate(t_data)
+
+    merged_kv = existing.kv_cache
+    if incoming.kv_cache is not None:
+        if existing.kv_cache is None:
+            merged_kv = incoming.kv_cache
+        else:
+            kv_data = existing.kv_cache.model_dump()
+            kv_data.update(incoming.kv_cache.model_dump(exclude_unset=True))
+            merged_kv = KVCacheConfig.model_validate(kv_data)
+
+    return OverrideRule(
+        pattern=existing.pattern,
+        scheme=merged_scheme,
+        transform=merged_transform,
+        kv_cache=merged_kv,
+        ignore_mode=incoming.ignore_mode if incoming.ignore_mode is not None else existing.ignore_mode,
+        reason=incoming.reason if incoming.reason is not None else existing.reason,
+    )
+
+
 def _upsert_override(overrides: list[OverrideRule], new_rule: OverrideRule) -> list[OverrideRule]:
     out: list[OverrideRule] = []
     replaced = False
     for rule in overrides:
         if rule.pattern == new_rule.pattern and not replaced:
-            out.append(new_rule)
+            out.append(_merge_override_rules(rule, new_rule))
             replaced = True
         elif rule.pattern != new_rule.pattern:
             out.append(rule)
@@ -313,6 +357,11 @@ def apply_eval_feedback(
     common_keys = [k for k in baseline if k in quantized]
     if configured_metrics:
         keys_to_check = [k for k in configured_metrics if k in common_keys]
+        if not keys_to_check:
+            raise ValueError(
+                f"None of eval_gate.metrics {configured_metrics!r} exist in both eval_results['baseline'] "
+                f"({sorted(baseline.keys())}) and eval_results['quantized'] ({sorted(quantized.keys())})."
+            )
     else:
         keys_to_check = common_keys
 

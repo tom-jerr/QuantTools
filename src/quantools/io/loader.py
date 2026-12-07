@@ -50,12 +50,21 @@ def _load_key_shard_map(model_dir: Path, topology: ModelTopology) -> dict[str, s
 def _ref_keys(refs: Iterable[TensorRef], decode: bool) -> list[str]:
     keys: list[str] = []
     for ref in refs:
-        keys.append(ref.key)
-        if not decode:
+        if decode:
+            out_key = (
+                f"{ref.key[:-len('.weight_packed')]}.weight"
+                if ref.key.endswith(".weight_packed")
+                else ref.key
+            )
+            keys.append(out_key)
+        else:
+            keys.append(ref.key)
             if ref.scale_key is not None:
                 keys.append(ref.scale_key)
             if ref.global_scale_key is not None:
                 keys.append(ref.global_scale_key)
+            if ref.shape_key is not None:
+                keys.append(ref.shape_key)
     return keys
 
 
@@ -87,7 +96,7 @@ class LazyShardLoader:
     def load_raw_tensors(self, refs: list[TensorRef]) -> dict[str, torch.Tensor]:
         by_shard: dict[str, list[str]] = {}
         for ref in refs:
-            for key in (ref.key, ref.scale_key, ref.global_scale_key):
+            for key in (ref.key, ref.scale_key, ref.global_scale_key, ref.shape_key):
                 if key is None:
                     continue
                 shard = ref.shard_file if key == ref.key else self._resolve_shard(key, ref.shard_file)
@@ -130,10 +139,18 @@ class LazyShardLoader:
 
         decoded: dict[str, torch.Tensor] = {}
         for ref in refs:
+            ref_meta = dict(self._meta)
+            if ref.shape_key is not None and ref.shape_key in raw:
+                ref_meta["weight_shape"] = tuple(int(d) for d in raw[ref.shape_key].tolist())
             tensor = self.decoder_registry.decode_tensor_ref(
-                raw, ref, target_dtype=target_dtype, meta=self._meta
+                raw, ref, target_dtype=target_dtype, meta=ref_meta
             )
-            decoded[ref.key] = tensor.to(device) if tensor.device != device else tensor
+            out_key = (
+                f"{ref.key[:-len('.weight_packed')]}.weight"
+                if ref.key.endswith(".weight_packed")
+                else ref.key
+            )
+            decoded[out_key] = tensor.to(device) if tensor.device != device else tensor
         return decoded
 
 

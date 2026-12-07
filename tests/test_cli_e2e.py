@@ -380,6 +380,12 @@ def test_cli_run_auto_with_eval_cmd_closed_loop_and_error_handling(
     assert (run_dir / "recipe_round1.yaml").is_file()
     assert not (run_dir / "recipe_round2.yaml").is_file()
     assert validate_checkpoint(run_dir / "output").ok is True
+    assert (run_dir / "after_metrics.json").is_file()
+    assert (run_dir / "decisions.json").is_file()
+    report_html = (run_dir / "report.html").read_text(encoding="utf-8")
+    assert "After SQNR" in report_html
+    assert "eval_drop_fallback" in report_html
+    assert "No anomalies flagged above thresholds." not in report_html
 
     # Actionable error on unknown preset / missing datasets package (exit 1 on CLI, ImportError/ValueError on helpers)
     assert (
@@ -739,3 +745,727 @@ def test_cli_distributed_2rank_pp_rank0_scatter_gather_preserves_fp8_on_rank1(
         assert torch.equal(out_q.view(torch.uint8), src_q.view(torch.uint8))
         assert s_key in f_out.keys()
         assert torch.equal(f_out.get_tensor(s_key), f_src.get_tensor(s_key))
+
+
+def test_cli_moe_real_router_indices_and_mixed_backend_within_unit(
+    tiny_moe_bf16_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import quantools.cli as cli_mod
+    from quantools.schema.recipe import KVCacheConfig, OverrideRule, QuantScheme, Recipe
+
+    # Clone tiny_moe_bf16 and deterministically route all tokens in layer 0 away from experts 2 and 3.
+    model_dir = tmp_path / "skewed_router_moe"
+    shutil.copytree(tiny_moe_bf16_dir, model_dir)
+    idx_data = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    for shard_name in set(idx_data["weight_map"].values()):
+        sp = model_dir / shard_name
+        td: dict[str, torch.Tensor] = {}
+        with safe_open(sp, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                td[k] = f.get_tensor(k)
+        changed = False
+        if "model.embed_tokens.weight" in td:
+            emb = td["model.embed_tokens.weight"].clone()
+            emb[:, 0] = 50.0
+            td["model.embed_tokens.weight"] = emb
+            changed = True
+        if "model.layers.0.mlp.gate.weight" in td:
+            w = torch.zeros_like(td["model.layers.0.mlp.gate.weight"], dtype=torch.float32)
+            w[:, 0] = torch.tensor([10.0, 8.0, -50.0, -50.0], dtype=torch.float32)
+            td["model.layers.0.mlp.gate.weight"] = w.to(torch.bfloat16)
+            changed = True
+        if changed:
+            save_file(td, sp)
+
+    # Install mock llmcompressor and auto_round to test Important #5 mixed-backend splitting within model.layers.0
+    lc_calls: list[str] = []
+    ar_calls: list[str] = []
+    lc_root = types.ModuleType("llmcompressor")
+    lc_mods = types.ModuleType("llmcompressor.modifiers")
+    lc_q = types.ModuleType("llmcompressor.modifiers.quantization")
+
+    class _MockGPTQ:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def quantize_module(self, module: torch.nn.Module, inputs: torch.Tensor | None = None) -> None:
+            lc_calls.append(getattr(module, "module_name", ""))
+            if inputs is not None:
+                _ = module(inputs)
+
+    lc_q.QuantizationModifier = _MockGPTQ  # type: ignore[attr-defined]
+    lc_q.GPTQModifier = _MockGPTQ  # type: ignore[attr-defined]
+    lc_mods.quantization = lc_q  # type: ignore[attr-defined]
+    lc_root.modifiers = lc_mods  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "llmcompressor", lc_root)
+    monkeypatch.setitem(sys.modules, "llmcompressor.modifiers", lc_mods)
+    monkeypatch.setitem(sys.modules, "llmcompressor.modifiers.quantization", lc_q)
+
+    ar_pkg = types.ModuleType("auto_round")
+
+    class _MockAR:
+        def __init__(self, model: torch.nn.Module, **kwargs: object) -> None:
+            self.model = model
+            self.dl = kwargs.get("dataloader") or []
+            for name, _ in model.named_modules():
+                if name:
+                    ar_calls.append(name)
+
+        def quantize(self) -> tuple[torch.nn.Module, dict]:
+            with torch.no_grad():
+                for b in self.dl:
+                    self.model(b)
+            return self.model, {}
+
+    ar_pkg.AutoRound = _MockAR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "auto_round", ar_pkg)
+
+    # Spy on _run_unit_forward to verify terminal lm_head forward is skipped in quantize (Important #6)
+    fwd_units: list[str] = []
+    orig_run_fwd = cli_mod._run_unit_forward
+
+    def _spy_run_fwd(unit, *args, **kwargs):
+        fwd_units.append(unit.name)
+        return orig_run_fwd(unit, *args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "_run_unit_forward", _spy_run_fwd)
+
+    out_dir = tmp_path / "mixed_moe_out"
+    recipe_path = tmp_path / "mixed_moe_recipe.yaml"
+    recipe = Recipe(
+        model_path=str(model_dir),
+        output_dir=str(out_dir),
+        storage="shared_posix",
+        calib_data="synthetic",
+        calib_samples=4,
+        defaults=QuantScheme(
+            backend="native_rtn",
+            w_bits=8,
+            w_type="int",
+            w_strategy="channel",
+            a_bits=8,
+            a_type="int",
+            a_dynamic=False,
+            a_strategy="tensor",
+        ),
+        kv_cache=KVCacheConfig(bits=8, type="float", float_dtype="fp8_e4m3", strategy="head"),
+        overrides=[
+            OverrideRule(pattern="*embed_tokens*", scheme=QuantScheme(ignore=True)),
+            OverrideRule(
+                pattern="model.layers.0",
+                transform=TransformConfig(method="hadamard", scope="unit_local", block_size=32, mode="auto_fuse_or_online"),
+            ),
+            OverrideRule(
+                pattern="model.layers.0.self_attn.o_proj",
+                scheme=QuantScheme(backend="llm_compressor", algorithm="gptq", w_bits=4, group_size=32),
+            ),
+            OverrideRule(
+                pattern="model.layers.0.mlp.shared_experts.down_proj",
+                scheme=QuantScheme(backend="auto_round", algorithm="autoround", w_bits=4, group_size=32),
+            ),
+        ],
+    )
+    save_recipe(recipe, recipe_path)
+    assert cli_mod.main(["quantize", "--recipe", str(recipe_path)]) == 0
+    assert validate_checkpoint(out_dir).ok is True
+
+    # Terminal lm_head forward was skipped in quantize
+    assert "lm_head" not in fwd_units
+    # Mixed backends within model.layers.0 ran properly AND preserved R2/R4 & KV calibration
+    assert "model.layers.0.self_attn.o_proj" in lc_calls
+    assert any("down_proj" in nm for nm in ar_calls)
+
+    manifest = json.loads((out_dir / "quantools_manifest.json").read_text(encoding="utf-8"))
+    assert any("expert 2" in w.lower() for w in manifest["warnings"]), manifest["warnings"]
+    assert any("expert 3" in w.lower() for w in manifest["warnings"]), manifest["warnings"]
+    assert any(r.get("role") == "R2" for r in manifest["fused_transforms"])
+    assert any(t.get("role") == "R4" and "shared_experts.down_proj" in str(t.get("target")) for t in manifest["online_transforms"])
+    assert "model.layers.0.self_attn.k_scale" in json.loads((out_dir / "model.safetensors.index.json").read_text())["weight_map"]
+
+
+def test_cli_stage0_r1_non_unit_final_norm_equiv_and_fp8_preserve_rejection(
+    tiny_moe_bf16_dir: Path,
+    tiny_moe_fp8_dir: Path,
+    tiny_dense_tied_dir: Path,
+    tmp_path: Path,
+) -> None:
+    import torch.nn.functional as F
+    from quantools.cli import main
+    from quantools.schema.recipe import OverrideRule, QuantScheme, Recipe
+
+    # 1. Untied model with non-unit model.norm.weight = linspace(0.5, 2.0, H)
+    model_dir = tmp_path / "non_unit_norm_model"
+    shutil.copytree(tiny_moe_bf16_dir, model_dir)
+    idx_data = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    for shard_name in set(idx_data["weight_map"].values()):
+        sp = model_dir / shard_name
+        td: dict[str, torch.Tensor] = {}
+        with safe_open(sp, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                td[k] = f.get_tensor(k)
+        changed = False
+        for k in list(td.keys()):
+            if k == "model.norm.weight":
+                td[k] = torch.linspace(0.5, 2.0, td[k].shape[0], dtype=torch.bfloat16)
+                changed = True
+            elif k.endswith(("input_layernorm.weight", "post_attention_layernorm.weight")):
+                td[k] = torch.linspace(0.7, 1.5, td[k].shape[0], dtype=torch.bfloat16)
+                changed = True
+        if changed:
+            save_file(td, sp)
+
+    out_dir = tmp_path / "s0_equiv_out"
+    recipe_path = tmp_path / "s0_equiv_recipe.yaml"
+    recipe = Recipe(
+        model_path=str(model_dir),
+        output_dir=str(out_dir),
+        storage="shared_posix",
+        ignore_mode="upcast_bf16",
+        stage0_transform=TransformConfig(
+            method="quarot", scope="stage0_global", block_size=32, seed=11, mode="offline_only"
+        ),
+        defaults=QuantScheme(ignore=True),
+    )
+    save_recipe(recipe, recipe_path)
+    assert main(["quantize", "--recipe", str(recipe_path)]) == 0
+    assert validate_checkpoint(out_dir).ok is True
+
+    # Load all tensors from source vs Stage-0 rotated exported checkpoint and compare end-to-end logits
+    def _load_all(d: Path) -> dict[str, torch.Tensor]:
+        wm = json.loads((d / "model.safetensors.index.json").read_text())["weight_map"]
+        out: dict[str, torch.Tensor] = {}
+        by_sh: dict[str, list[str]] = {}
+        for k, sh in wm.items():
+            by_sh.setdefault(sh, []).append(k)
+        for sh, ks in by_sh.items():
+            with safe_open(d / sh, framework="pt", device="cpu") as f:
+                for k in ks:
+                    out[k] = f.get_tensor(k).to(torch.float32)
+        return out
+
+    def _rmsnorm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * w
+
+    def _forward_logits(w: dict[str, torch.Tensor], tokens: torch.Tensor) -> torch.Tensor:
+        x = F.embedding(tokens, w["model.embed_tokens.weight"])
+        for l_idx in range(4):
+            p = f"model.layers.{l_idx}"
+            h = _rmsnorm(x, w[f"{p}.input_layernorm.weight"])
+            q = F.linear(h, w[f"{p}.self_attn.q_proj.weight"]).view(1, 4, 4, 32).transpose(1, 2)
+            k = F.linear(h, w[f"{p}.self_attn.k_proj.weight"]).view(1, 4, 2, 32).transpose(1, 2).repeat_interleave(2, dim=1)
+            v = F.linear(h, w[f"{p}.self_attn.v_proj.weight"]).view(1, 4, 2, 32).transpose(1, 2).repeat_interleave(2, dim=1)
+            attn = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(1, 4, 128)
+            x = x + F.linear(attn, w[f"{p}.self_attn.o_proj.weight"])
+            hm = _rmsnorm(x, w[f"{p}.post_attention_layernorm.weight"])
+            sg = F.linear(hm, w[f"{p}.mlp.shared_experts.gate_proj.weight"])
+            su = F.linear(hm, w[f"{p}.mlp.shared_experts.up_proj.weight"])
+            mlp_out = F.linear(F.silu(sg) * su, w[f"{p}.mlp.shared_experts.down_proj.weight"])
+            router_logits = F.linear(hm.reshape(-1, hm.shape[-1]), w[f"{p}.mlp.gate.weight"])
+            probs = F.softmax(router_logits, dim=-1)
+            vals, idx = torch.topk(probs, k=2, dim=-1)
+            vals = vals / vals.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+            flat_hm = hm.reshape(-1, hm.shape[-1])
+            routed_out = torch.zeros_like(flat_hm)
+            for eid in range(4):
+                mask = idx == eid
+                tok = mask.any(dim=-1).nonzero(as_tuple=False).reshape(-1)
+                if tok.numel() == 0:
+                    continue
+                eg = F.linear(flat_hm[tok], w[f"{p}.mlp.experts.{eid}.gate_proj.weight"])
+                eu = F.linear(flat_hm[tok], w[f"{p}.mlp.experts.{eid}.up_proj.weight"])
+                ed = F.linear(F.silu(eg) * eu, w[f"{p}.mlp.experts.{eid}.down_proj.weight"])
+                w_tok = (vals[tok] * mask[tok].to(torch.float32)).sum(dim=-1, keepdim=True)
+                routed_out.index_add_(0, tok, ed * w_tok)
+            x = x + mlp_out + routed_out.reshape_as(hm)
+        x_fn = _rmsnorm(x, w["model.norm.weight"])
+        return F.linear(x_fn, w["lm_head.weight"])
+
+    toks = torch.tensor([[1, 7, 15, 31]], dtype=torch.long)
+    w_src = _load_all(model_dir)
+    w_rot = _load_all(out_dir)
+    assert torch.allclose(w_rot["model.norm.weight"], torch.ones_like(w_rot["model.norm.weight"]))
+    logits_fp = _forward_logits(w_src, toks)
+    logits_rot = _forward_logits(w_rot, toks)
+    assert torch.allclose(logits_rot, logits_fp, atol=2e-2, rtol=2e-2)
+
+    # 2. Stage-0 R1 + preserve_source on block_fp8 module must fail fast with exit code 1 (ValueError)
+    bad_fp8_recipe = tmp_path / "bad_s0_fp8.yaml"
+    save_recipe(
+        Recipe(
+            model_path=str(tiny_moe_fp8_dir),
+            output_dir=str(tmp_path / "bad_s0_fp8_out"),
+            storage="shared_posix",
+            ignore_mode="preserve_source",
+            stage0_transform=TransformConfig(method="hadamard", scope="stage0_global", block_size=32, mode="offline_only"),
+            overrides=[OverrideRule(pattern="*q_proj*", scheme=QuantScheme(ignore=True), ignore_mode="preserve_source")],
+        ),
+        bad_fp8_recipe,
+    )
+    assert main(["quantize", "--recipe", str(bad_fp8_recipe)]) == 1
+
+    # 3. Stage-0 R1 + tied lm_head + non-unit model.norm.weight must fail fast
+    bad_tied_dir = tmp_path / "bad_tied_non_unit"
+    shutil.copytree(tiny_dense_tied_dir, bad_tied_dir)
+    t_idx = json.loads((bad_tied_dir / "model.safetensors.index.json").read_text())
+    norm_sh = bad_tied_dir / t_idx["weight_map"]["model.norm.weight"]
+    td_n = {}
+    with safe_open(norm_sh, framework="pt", device="cpu") as f:
+        for k in f.keys():
+            td_n[k] = f.get_tensor(k)
+    td_n["model.norm.weight"] = torch.linspace(0.5, 2.0, td_n["model.norm.weight"].shape[0], dtype=torch.bfloat16)
+    save_file(td_n, norm_sh)
+    bad_tied_recipe = tmp_path / "bad_tied_s0.yaml"
+    save_recipe(
+        Recipe(
+            model_path=str(bad_tied_dir),
+            output_dir=str(tmp_path / "bad_tied_s0_out"),
+            stage0_transform=TransformConfig(method="hadamard", scope="stage0_global", block_size=32, mode="offline_only"),
+        ),
+        bad_tied_recipe,
+    )
+    assert main(["quantize", "--recipe", str(bad_tied_recipe)]) == 1
+
+
+def test_cli_deepseek_mla_diagnose_quantize_validate_e2e(tmp_path: Path) -> None:
+    from quantools.cli import main
+    from quantools.schema.recipe import Recipe
+
+    model_dir = tmp_path / "synthetic_deepseek_mla"
+    model_dir.mkdir()
+    gen = torch.Generator().manual_seed(909)
+    h, q_rank, kv_rank, n_heads, nope_d, rope_d, v_d, inter, vocab = 96, 32, 32, 4, 16, 8, 16, 64, 128
+
+    def randn(*shape: int) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+
+    tensors: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": randn(vocab, h),
+    }
+    for l_idx in range(2):
+        p = f"model.layers.{l_idx}"
+        tensors[f"{p}.input_layernorm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+        tensors[f"{p}.self_attn.q_a_proj.weight"] = randn(q_rank, h)
+        tensors[f"{p}.self_attn.q_a_layernorm.weight"] = torch.ones(q_rank, dtype=torch.bfloat16)
+        tensors[f"{p}.self_attn.q_b_proj.weight"] = randn(n_heads * (nope_d + rope_d), q_rank)
+        tensors[f"{p}.self_attn.kv_a_proj_with_mqa.weight"] = randn(kv_rank + rope_d, h)
+        tensors[f"{p}.self_attn.kv_a_layernorm.weight"] = torch.ones(kv_rank, dtype=torch.bfloat16)
+        tensors[f"{p}.self_attn.kv_b_proj.weight"] = randn(n_heads * (nope_d + v_d), kv_rank)
+        tensors[f"{p}.self_attn.o_proj.weight"] = randn(h, n_heads * v_d)
+        tensors[f"{p}.post_attention_layernorm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+        tensors[f"{p}.mlp.gate.weight"] = randn(4, h)
+        tensors[f"{p}.mlp.shared_experts.gate_proj.weight"] = randn(inter, h)
+        tensors[f"{p}.mlp.shared_experts.up_proj.weight"] = randn(inter, h)
+        tensors[f"{p}.mlp.shared_experts.down_proj.weight"] = randn(h, inter)
+        for e in range(4):
+            tensors[f"{p}.mlp.experts.{e}.gate_proj.weight"] = randn(inter, h)
+            tensors[f"{p}.mlp.experts.{e}.up_proj.weight"] = randn(inter, h)
+            tensors[f"{p}.mlp.experts.{e}.down_proj.weight"] = randn(h, inter)
+    tensors["model.norm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+    tensors["lm_head.weight"] = randn(vocab, h)
+
+    save_file(tensors, model_dir / "model.safetensors")
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v3",
+                "num_hidden_layers": 2,
+                "hidden_size": h,
+                "num_attention_heads": n_heads,
+                "num_key_value_heads": n_heads,
+                "q_lora_rank": q_rank,
+                "kv_lora_rank": kv_rank,
+                "qk_nope_head_dim": nope_d,
+                "qk_rope_head_dim": rope_d,
+                "v_head_dim": v_d,
+                "num_experts_per_tok": 2,
+                "vocab_size": vocab,
+                "tie_word_embeddings": False,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "mla_run"
+    cfg_path = tmp_path / "mla_cfg.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "base_scheme: w4a8_kv8_head",
+                "storage: shared_posix",
+                "calib_data: synthetic",
+                "defaults:",
+                "  w_bits: 4",
+                "  w_type: int",
+                "  w_strategy: group",
+                "  group_size: 32",
+                "  a_bits: 8",
+                "  a_type: int",
+                "  a_dynamic: false",
+                "  a_strategy: tensor",
+                "kv_cache:",
+                "  bits: 8",
+                "  type: float",
+                "  float_dtype: fp8_e4m3",
+                "  strategy: head",
+                f"output_dir: {run_dir / 'output'}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert main(["run", "--auto", "--model", str(model_dir), "--config", str(cfg_path)]) == 0
+    out_dir = run_dir / "output"
+    assert validate_checkpoint(out_dir).ok is True
+
+    metrics_data = json.loads((run_dir / "metrics.json").read_text())
+    assert "o_proj" in metrics_data["component_matrix"]
+    assert "kv_cache" in metrics_data["component_matrix"]
+    out_cfg = json.loads((out_dir / "config.json").read_text())
+    assert out_cfg["quantization_config"]["kv_cache_scheme"]["head_dim"] == kv_rank
+    assert out_cfg["quantization_config"]["kv_cache_scheme"]["is_mla"] is True
+    out_idx = json.loads((out_dir / "model.safetensors.index.json").read_text())
+    assert "model.layers.0.self_attn.kv_latent_scale" in out_idx["weight_map"]
+    assert "model.layers.0.self_attn.k_pe_scale" in out_idx["weight_map"]
+
+
+def test_cli_tied_lm_head_unit_local_rotation_and_ct_fp4_input(
+    tiny_dense_tied_dir: Path,
+    tmp_path: Path,
+) -> None:
+    from quantools.cli import main
+    from quantools.export.packer import pack_int4_to_int32
+    from quantools.schema.recipe import OverrideRule, QuantScheme, Recipe
+
+    # 1. Critical #6: tied lm_head + unit_local rotation (both hadamard and spinquant)
+    for rot_method in ("hadamard", "spinquant"):
+        out_dir = tmp_path / f"tied_rot_{rot_method}"
+        recipe_path = tmp_path / f"tied_rot_{rot_method}.yaml"
+        recipe = Recipe(
+            model_path=str(tiny_dense_tied_dir),
+            output_dir=str(out_dir),
+            storage="shared_posix",
+            defaults=QuantScheme(w_bits=4, w_type="int", w_strategy="group", group_size=32),
+            overrides=[
+                OverrideRule(pattern="*embed_tokens*", scheme=QuantScheme(ignore=True)),
+                OverrideRule(
+                    pattern="lm_head",
+                    scheme=QuantScheme(w_bits=8, w_strategy="channel", group_size=None),
+                    transform=TransformConfig(
+                        method=rot_method, scope="unit_local", block_size=32, mode="auto_fuse_or_online", steps=5
+                    ),
+                ),
+            ],
+        )
+        save_recipe(recipe, recipe_path)
+        assert main(["quantize", "--recipe", str(recipe_path)]) == 0
+        rep = validate_checkpoint(out_dir)
+        assert rep.ok is True, rep.errors
+
+        out_cfg = json.loads((out_dir / "config.json").read_text())
+        qcfg = out_cfg["quantization_config"]
+        assert any(t["target"] == "lm_head" and t["scope"] == "unit_local" for t in qcfg["quantools_transforms"])
+        all_targets = [t for g in qcfg["config_groups"].values() for t in g["targets"]]
+        assert all_targets.count("model.embed_tokens") == 1
+        out_wm = json.loads((out_dir / "model.safetensors.index.json").read_text())["weight_map"]
+        assert "model.embed_tokens.weight_scale" not in out_wm
+
+    # 2. Important #1: compressed-tensors .weight_packed FP4 input checkpoint -> quantize + preserve_source
+    ct_src = tmp_path / "ct_fp4_e2e_src"
+    ct_src.mkdir()
+    gen = torch.Generator().manual_seed(505)
+    h, vocab, gs = 64, 32, 32
+    codes = torch.randint(0, 16, (h, h), generator=gen, dtype=torch.int8) - 8
+    packed_q, w_shape = pack_int4_to_int32(codes, signed=True)
+    w_scale = torch.full((h, h // gs), 0.1, dtype=torch.bfloat16)
+    save_file(
+        {
+            "model.embed_tokens.weight": torch.randn((vocab, h), generator=gen, dtype=torch.bfloat16),
+            "model.layers.0.self_attn.q_proj.weight_packed": packed_q.clone(),
+            "model.layers.0.self_attn.q_proj.weight_shape": w_shape.clone(),
+            "model.layers.0.self_attn.q_proj.weight_scale": w_scale.clone(),
+            "model.layers.0.self_attn.k_proj.weight_packed": packed_q.clone(),
+            "model.layers.0.self_attn.k_proj.weight_shape": w_shape.clone(),
+            "model.layers.0.self_attn.k_proj.weight_scale": w_scale.clone(),
+            "model.layers.0.self_attn.v_proj.weight_packed": packed_q.clone(),
+            "model.layers.0.self_attn.v_proj.weight_shape": w_shape.clone(),
+            "model.layers.0.self_attn.v_proj.weight_scale": w_scale.clone(),
+            "model.layers.0.self_attn.o_proj.weight_packed": packed_q.clone(),
+            "model.layers.0.self_attn.o_proj.weight_shape": w_shape.clone(),
+            "model.layers.0.self_attn.o_proj.weight_scale": w_scale.clone(),
+            "model.norm.weight": torch.ones(h, dtype=torch.bfloat16),
+            "lm_head.weight": torch.randn((vocab, h), generator=gen, dtype=torch.bfloat16),
+        },
+        ct_src / "model.safetensors",
+    )
+    (ct_src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "num_hidden_layers": 1,
+                "hidden_size": h,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "vocab_size": vocab,
+                "tie_word_embeddings": False,
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "config_groups": {
+                        "g0": {
+                            "format": "pack-quantized",
+                            "targets": ["Linear"],
+                            "weights": {"num_bits": 4, "type": "float", "float_dtype": "fp4_e2m1", "group_size": gs},
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ct_out = tmp_path / "ct_fp4_e2e_out"
+    ct_recipe = tmp_path / "ct_fp4_e2e_recipe.yaml"
+    save_recipe(
+        Recipe(
+            model_path=str(ct_src),
+            output_dir=str(ct_out),
+            storage="shared_posix",
+            ignore_mode="preserve_source",
+            defaults=QuantScheme(w_bits=8, w_type="int", w_strategy="channel", group_size=None),
+            overrides=[
+                OverrideRule(pattern="*embed_tokens*", scheme=QuantScheme(ignore=True)),
+                OverrideRule(
+                    pattern="model.layers.0.self_attn.q_proj",
+                    scheme=QuantScheme(ignore=True),
+                    ignore_mode="preserve_source",
+                ),
+            ],
+        ),
+        ct_recipe,
+    )
+    assert main(["quantize", "--recipe", str(ct_recipe)]) == 0
+    assert validate_checkpoint(ct_out).ok is True
+    ct_wm = json.loads((ct_out / "model.safetensors.index.json").read_text())["weight_map"]
+    assert "model.layers.0.self_attn.q_proj.weight_packed" in ct_wm
+    assert "model.layers.0.self_attn.q_proj.weight_shape" in ct_wm
+    assert "model.layers.0.self_attn.k_proj.weight" in ct_wm
+
+
+def _dist_after_report_and_cache_sync_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    model_dir_str: str,
+    run_dir_str: str,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        import quantools.cli as cli_mod
+        from quantools.diagnostics.sensitivity import DiagnosticReport
+        from quantools.distributed import init_dist_context
+
+        dist_ctx = init_dist_context(backend="gloo")
+        run_dir = Path(run_dir_str)
+        recipe = load_recipe(run_dir / "recipe.yaml")
+        before_report = DiagnosticReport.load_json(run_dir / "metrics.json")
+
+        # Important #3: asymmetric cache (pre-populate rank 0 only!) must sync missing_indices cleanly without deadlock
+        topo, loader, _, cache, _, engine = cli_mod._build_engine(
+            Path(model_dir_str), recipe, dist_ctx, run_dir / ".asym_cache"
+        )
+        from quantools.schema.types import ActivationBatch
+
+        if rank == 0:
+            cache.put("model.layers.3", ActivationBatch(hidden_states=torch.ones(2, 4, topo.hidden_size, dtype=torch.bfloat16)))
+        calib_tokens = cli_mod.load_calibration_tokens(recipe.calib_data, Path(model_dir_str), max_samples=4)
+        cli_mod._populate_missing_cache(engine, loader, recipe, calib_tokens, {"model.layers.3"}, {})
+        assert "model.layers.3" in cache
+
+        # Critical #1: num_layers=10 (> 8) triggers LP _compute_after_report across 2 ranks on 1 MoE unit without hanging!
+        after_rep = cli_mod._compute_after_report(
+            run_dir, recipe, before_report, ["model.layers.3"], dist_ctx
+        )
+        assert any(m.unit_name == "model.layers.3" for m in after_rep.unit_metrics)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cli_distributed_2rank_compute_after_report_over_8_layers_and_cache_sync(tmp_path: Path) -> None:
+    from quantools.cli import main
+    from quantools.diagnostics.sensitivity import DiagnosticReport
+    from quantools.schema.recipe import QuantScheme, Recipe
+    from quantools.schema.types import UnitMetrics
+
+    # Build a 10-layer (> 8) tiny MoE checkpoint
+    model_dir = tmp_path / "moe_10_layers"
+    model_dir.mkdir()
+    gen = torch.Generator().manual_seed(777)
+    h, inter, kv, vocab, n_exp = 32, 32, 16, 64, 2
+
+    def randn(*shape: int) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+
+    tensors: dict[str, torch.Tensor] = {"model.embed_tokens.weight": randn(vocab, h)}
+    unit_names = ["model.embed_tokens"]
+    for i in range(10):
+        p = f"model.layers.{i}"
+        unit_names.append(p)
+        tensors[f"{p}.input_layernorm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+        tensors[f"{p}.self_attn.q_proj.weight"] = randn(h, h)
+        tensors[f"{p}.self_attn.k_proj.weight"] = randn(kv, h)
+        tensors[f"{p}.self_attn.v_proj.weight"] = randn(kv, h)
+        tensors[f"{p}.self_attn.o_proj.weight"] = randn(h, h)
+        tensors[f"{p}.post_attention_layernorm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+        tensors[f"{p}.mlp.gate.weight"] = randn(n_exp, h)
+        for e in range(n_exp):
+            tensors[f"{p}.mlp.experts.{e}.gate_proj.weight"] = randn(inter, h)
+            tensors[f"{p}.mlp.experts.{e}.up_proj.weight"] = randn(inter, h)
+            tensors[f"{p}.mlp.experts.{e}.down_proj.weight"] = randn(h, inter)
+    tensors["model.norm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+    tensors["lm_head.weight"] = randn(vocab, h)
+    unit_names.extend(["model.norm", "lm_head"])
+
+    save_file(tensors, model_dir / "model.safetensors")
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_moe",
+                "num_hidden_layers": 10,
+                "hidden_size": h,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 16,
+                "vocab_size": vocab,
+                "num_routed_experts": n_exp,
+                "num_experts_per_tok": 1,
+                "tie_word_embeddings": False,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "lp_10_run"
+    run_dir.mkdir()
+    recipe = Recipe(
+        model_path=str(model_dir),
+        output_dir=str(run_dir / "output"),
+        storage="rank0_scatter_gather",
+        forward_mode="layer_stream",
+        calib_data="synthetic",
+        calib_samples=2,
+        defaults=QuantScheme(w_bits=4, w_type="int", w_strategy="group", group_size=16),
+    )
+    save_recipe(recipe, run_dir / "recipe.yaml")
+    dummy_metrics = [
+        UnitMetrics(u, 5.0, 4.0, 3.0, 0.1, 20.0, 0.01, 0.99, 20.0) for u in unit_names
+    ]
+    DiagnosticReport(unit_metrics=dummy_metrics, component_matrix={}, topk_e2e={}).save_json(run_dir / "metrics.json")
+
+    port = _find_free_port()
+    mp.spawn(
+        _dist_after_report_and_cache_sync_worker,
+        args=(2, port, str(model_dir), str(run_dir)),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _dist_pp_tied_and_shared_posix_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    tied_model_str: str,
+    diag_run_str: str,
+    sp_recipe_str: str,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        import quantools.cli as cli_mod
+
+        # 1. Important #2: PP + rank0_scatter_gather diagnose + quantize on tied model (lm_head on rank 1)
+        rc_d = cli_mod.main(
+            [
+                "diagnose",
+                "--model",
+                tied_model_str,
+                "--base-scheme",
+                "w4a16",
+                "--out",
+                diag_run_str,
+                "--storage",
+                "rank0_scatter_gather",
+                "--forward-mode",
+                "pp",
+                "--top-k-e2e",
+                "2",
+            ]
+        )
+        assert rc_d == 0
+        rc_q1 = cli_mod.main(["quantize", "--recipe", str(Path(diag_run_str) / "recipe.yaml")])
+        assert rc_q1 == 0
+
+        # 2. Important #6: PP + shared_posix writes non-rank-0 unit shards directly without _send_tensor_dict
+        orig_send = cli_mod._send_tensor_dict
+
+        def _forbid_shard_send(*args: object, **kwargs: object) -> None:
+            raise AssertionError("PP + shared_posix must write shards directly without sending to rank 0")
+
+        cli_mod._send_tensor_dict = _forbid_shard_send  # type: ignore[assignment]
+        try:
+            rc_q2 = cli_mod.main(["quantize", "--recipe", sp_recipe_str])
+            assert rc_q2 == 0
+        finally:
+            cli_mod._send_tensor_dict = orig_send  # type: ignore[assignment]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cli_distributed_2rank_pp_tied_lm_head_and_shared_posix_direct_write(
+    tiny_dense_tied_dir: Path,
+    tmp_path: Path,
+) -> None:
+    from quantools.schema.recipe import OverrideRule, QuantScheme, Recipe
+
+    diag_run = tmp_path / "pp_tied_diag"
+    sp_out = tmp_path / "pp_shared_posix_out"
+    sp_recipe = tmp_path / "pp_shared_posix_recipe.yaml"
+    save_recipe(
+        Recipe(
+            model_path=str(tiny_dense_tied_dir),
+            output_dir=str(sp_out),
+            storage="shared_posix",
+            forward_mode="pp",
+            defaults=QuantScheme(w_bits=4, w_type="int", w_strategy="group", group_size=32),
+            overrides=[OverrideRule(pattern="*embed_tokens*", scheme=QuantScheme(ignore=True))],
+        ),
+        sp_recipe,
+    )
+
+    port = _find_free_port()
+    mp.spawn(
+        _dist_pp_tied_and_shared_posix_worker,
+        args=(2, port, str(tiny_dense_tied_dir), str(diag_run), str(sp_recipe)),
+        nprocs=2,
+        join=True,
+    )
+    metrics = json.loads((diag_run / "metrics.json").read_text())
+    assert "lm_head" in metrics["topk_e2e"]
+    lm_m = next(m for m in metrics["unit_metrics"] if m["unit_name"] == "lm_head")
+    assert lm_m["e2e_kl_div"] is not None
+    assert validate_checkpoint(Path(load_recipe(diag_run / "recipe.yaml").output_dir)).ok is True
+    assert validate_checkpoint(sp_out).ok is True

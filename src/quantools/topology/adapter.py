@@ -34,6 +34,12 @@ class ModelTopology:
     tie_word_embeddings: bool
     units: list[LayerUnit] = field(default_factory=list)
     mtp_refs: dict[str, TensorRef] = field(default_factory=dict)
+    num_attention_heads: int = 1
+    kv_lora_rank: int | None = None
+    qk_nope_head_dim: int | None = None
+    qk_rope_head_dim: int | None = None
+    v_head_dim: int | None = None
+    num_experts_per_tok: int = 2
 
 
 def _read_key_shard_map(model_dir: Path) -> dict[str, str]:
@@ -61,9 +67,24 @@ def _read_key_shard_map(model_dir: Path) -> dict[str, str]:
 
 def _detect_fp4_format(qcfg: dict) -> str:
     fmt = qcfg.get("format")
-    if isinstance(fmt, str) and fmt:
+    if isinstance(fmt, str) and fmt and fmt not in ("pack-quantized", "compressed-tensors"):
         return fmt
     method = qcfg.get("quant_method")
+    if method == "compressed-tensors":
+        groups = qcfg.get("config_groups")
+        if isinstance(groups, dict):
+            for grp in groups.values():
+                if not isinstance(grp, dict):
+                    continue
+                w_cfg = grp.get("weights") or {}
+                fd = str(w_cfg.get("float_dtype") or "")
+                if "nvfp4" in fd or w_cfg.get("group_size") == 16:
+                    return "nvfp4"
+                if "mxfp4" in fd:
+                    return "mxfp4"
+                if "fp4" in fd:
+                    return "fp4"
+        return "fp4"
     if isinstance(method, str) and method:
         return method
     return "fp4"
@@ -81,11 +102,13 @@ def _build_tensor_ref(key: str, shard_file: str, key_map: dict[str, str], config
             if f"{stem}.weight_global_scale" in key_map
             else (f"{stem}.global_scale" if f"{stem}.global_scale" in key_map else None)
         )
+        shape_key = f"{stem}.weight_shape" if f"{stem}.weight_shape" in key_map else None
         return TensorRef(
             key=key,
             shard_file=shard_file,
             scale_key=scale_key,
             global_scale_key=gscale_key,
+            shape_key=shape_key,
             source_format=_detect_fp4_format(qcfg),
         )
 
@@ -98,12 +121,14 @@ def _build_tensor_ref(key: str, shard_file: str, key_map: dict[str, str], config
             if f"{stem}.weight_global_scale" in key_map
             else (f"{stem}.global_scale" if f"{stem}.global_scale" in key_map else None)
         )
+        shape_key = f"{stem}.weight_shape" if f"{stem}.weight_shape" in key_map else None
         if scale_inv_key in key_map:
             return TensorRef(
                 key=key,
                 shard_file=shard_file,
                 scale_key=scale_inv_key,
                 global_scale_key=gscale_key,
+                shape_key=shape_key,
                 source_format="block_fp8",
             )
         if scale_key in key_map:
@@ -113,6 +138,7 @@ def _build_tensor_ref(key: str, shard_file: str, key_map: dict[str, str], config
                 shard_file=shard_file,
                 scale_key=scale_key,
                 global_scale_key=gscale_key,
+                shape_key=shape_key,
                 source_format=fmt,
             )
 
@@ -129,7 +155,22 @@ def parse_topology(model_dir: Path, passthrough_mtp: Literal["copy", "drop"] = "
     hidden_size = int(config["hidden_size"])
     num_heads = int(config.get("num_attention_heads", 1))
     num_kv_heads = int(config.get("num_key_value_heads") or num_heads)
-    head_dim = int(config.get("head_dim") or (hidden_size // max(num_heads, 1)))
+    kv_lora_rank = int(config["kv_lora_rank"]) if config.get("kv_lora_rank") is not None else None
+    qk_nope_head_dim = int(config["qk_nope_head_dim"]) if config.get("qk_nope_head_dim") is not None else None
+    qk_rope_head_dim = int(config["qk_rope_head_dim"]) if config.get("qk_rope_head_dim") is not None else None
+    v_head_dim = int(config["v_head_dim"]) if config.get("v_head_dim") is not None else None
+    num_experts_per_tok = int(config.get("num_experts_per_tok") or 2)
+    raw_head_dim = config.get("head_dim")
+    if raw_head_dim is not None:
+        head_dim = int(raw_head_dim)
+    elif v_head_dim is not None:
+        head_dim = v_head_dim
+    elif qk_nope_head_dim is not None and qk_rope_head_dim is not None:
+        head_dim = qk_nope_head_dim + qk_rope_head_dim
+    elif kv_lora_rank is not None:
+        head_dim = kv_lora_rank
+    else:
+        head_dim = hidden_size // max(num_heads, 1)
     tie_word_embeddings = bool(config.get("tie_word_embeddings", False))
     model_type = str(config.get("model_type", "unknown"))
 
@@ -212,4 +253,10 @@ def parse_topology(model_dir: Path, passthrough_mtp: Literal["copy", "drop"] = "
         tie_word_embeddings=tie_word_embeddings,
         units=units,
         mtp_refs=mtp_refs,
+        num_attention_heads=num_heads,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        num_experts_per_tok=num_experts_per_tok,
     )

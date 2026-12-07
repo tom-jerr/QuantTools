@@ -522,3 +522,117 @@ def test_block_kv_fake_quant_handles_non_divisible_head_dim_and_viz_scales_above
     assert c3_fig.axes[0].get_ylim()[1] >= 89.0 * 1.1
 
 
+def test_eval_feedback_zero_overlap_error_and_upsert_override_preserves_fields() -> None:
+    # Important #8a: zero overlap between eval_gate.metrics and eval_results raises ValueError
+    recipe_typo = Recipe(
+        model_path="/models/tiny",
+        output_dir="/runs/out",
+        eval_gate=EvalGateConfig(max_drop=0.015, metrics=["nonexistent_metric_typo"]),
+    )
+    report = DiagnosticReport(
+        unit_metrics=[
+            UnitMetrics("model.layers.0", 5.0, 4.0, 3.0, 0.1, 20.0, 0.001, 0.99, 25.0, e2e_kl_div=0.01),
+        ],
+        component_matrix={},
+        topk_e2e={},
+    )
+    with pytest.raises(ValueError, match="nonexistent_metric_typo"):
+        apply_eval_feedback(
+            recipe_typo,
+            report,
+            {"baseline": {"gsm8k": 0.9}, "quantized": {"gsm8k": 0.4}},
+        )
+
+    # Important #8b: _upsert_override merges onto existing OverrideRule without dropping kv_cache/transform/ignore_mode
+    from quantools.diagnostics.policy import _upsert_override
+
+    existing = OverrideRule(
+        pattern="model.layers.2",
+        scheme=QuantScheme(w_bits=4, a_bits=8, group_size=128),
+        kv_cache=KVCacheConfig(bits=8, strategy="channel"),
+        transform=TransformConfig(method="hadamard", block_size=32),
+        ignore_mode="upcast_bf16",
+    )
+    incoming = OverrideRule(
+        pattern="model.layers.2",
+        scheme=QuantScheme(w_bits=8, w_strategy="channel", group_size=None),
+        reason="Round 1 patch",
+    )
+    merged_list = _upsert_override([existing], incoming)
+    assert len(merged_list) == 1
+    m_rule = merged_list[0]
+    assert m_rule.scheme is not None and m_rule.scheme.w_bits == 8 and m_rule.scheme.a_bits == 8
+    assert m_rule.kv_cache is not None and m_rule.kv_cache.strategy == "channel"
+    assert m_rule.transform is not None and m_rule.transform.method == "hadamard"
+    assert m_rule.ignore_mode == "upcast_bf16"
+    assert m_rule.reason == "Round 1 patch"
+
+
+def test_replay_vram_scaling_skips_y_fp_and_clears_weights_before_tail(
+    tiny_moe_bf16_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quantools.diagnostics.sensitivity as sens_mod
+
+    topo = parse_topology(tiny_moe_bf16_dir)
+    loader = LazyShardLoader(tiny_moe_bf16_dir, topo, DecoderRegistry())
+    dist_ctx = DistContext()
+    engine = LayerStreamingEngine(
+        topology=topo,
+        transport=StorageTransport(mode="shared_posix", dist_ctx=dist_ctx),
+        cache=ActivationCache(mode="gpu_stream", cache_dir=None, dtype=torch.bfloat16),
+        profiler=StageProfiler(),
+        dist_ctx=dist_ctx,
+    )
+    recipe = Recipe(model_path=str(tiny_moe_bf16_dir), output_dir=str(tmp_path / "out"))
+    calib_tokens = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+
+    # 1. _run_unit_forward with collect_metrics=False, run_quantized=True calls _linear_op ONLY ONCE on lm_head (no y_fp!)
+    lm_unit = next(u for u in topo.units if u.kind == "lm_head")
+    lm_w = loader.load_unit_tensors(lm_unit, decode=True)
+    x_hidden = torch.randn(1, 4, topo.hidden_size, dtype=torch.bfloat16)
+    linear_calls: list[bool] = []
+    orig_linear_op = sens_mod._linear_op
+
+    def _spy_linear_op(*args: object, **kwargs: object):
+        linear_calls.append(kwargs.get("scheme") is not None)
+        return orig_linear_op(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sens_mod, "_linear_op", _spy_linear_op)
+    sens_mod._run_unit_forward(
+        lm_unit,
+        lm_w,
+        sens_mod.ActivationBatch(hidden_states=x_hidden),
+        recipe,
+        num_kv_heads=topo.num_kv_heads,
+        head_dim=topo.head_dim,
+        collect_metrics=False,
+        run_quantized=True,
+    )
+    assert linear_calls == [True]
+    monkeypatch.setattr(sens_mod, "_linear_op", orig_linear_op)
+
+    # 2. run_sensitivity_diagnosis clears current-layer weights BEFORE loading tail layers in _replay_worker
+    load_events: list[str] = []
+    orig_load = loader.load_unit_tensors
+    kept_dicts: list[dict[str, torch.Tensor]] = []
+    orig_fwd = sens_mod._run_unit_forward
+
+    def _spy_load(unit, *args, **kwargs):
+        res = orig_load(unit, *args, **kwargs)
+        load_events.append(f"load:{unit.name}")
+        return res
+
+    def _spy_fwd(unit, weights, *args, **kwargs):
+        if kwargs.get("run_quantized") is True and kwargs.get("collect_metrics") is False:
+            kept_dicts.append(weights)
+        elif kept_dicts:
+            # By the time _replay_tail runs downstream units, current-layer weights must already be cleared!
+            assert all(len(d) == 0 for d in kept_dicts)
+        return orig_fwd(unit, weights, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "load_unit_tensors", _spy_load)
+    monkeypatch.setattr(sens_mod, "_run_unit_forward", _spy_fwd)
+    run_sensitivity_diagnosis(engine, loader, recipe, calib_tokens, top_k_e2e=2)
+    assert len(kept_dicts) > 0
+
+

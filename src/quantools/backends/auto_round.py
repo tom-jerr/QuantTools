@@ -12,12 +12,12 @@ from quantools.backends.native_rtn import (
     _extract_primary_unit_cfg,
     build_config_groups,
     calibrate_activation_scale,
-    compute_module_calibration_input,
     extract_expert_id,
     handle_ignored_or_aux_tensor,
     maybe_apply_unit_rotation,
     maybe_calibrate_kv_cache,
     quantize_weight_rtn,
+    resolve_backend_calibration_input,
     resolve_module_cfg,
     slice_expert_activations,
 )
@@ -73,10 +73,10 @@ class _UnitModuleWrapper(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         outs: list[torch.Tensor] = []
         for key, mod in self._key_to_mod.items():
-            if x.shape[-1] == mod.in_features:
-                act = x
-            elif key in self._per_mod_inputs and self._per_mod_inputs[key].shape[-1] == mod.in_features:
+            if key in self._per_mod_inputs and self._per_mod_inputs[key].shape[-1] == mod.in_features:
                 act = self._per_mod_inputs[key]
+            elif x.shape[-1] == mod.in_features:
+                act = x
             else:
                 continue
             y = mod(act.to(device=mod.weight.device, dtype=mod.weight.dtype))
@@ -172,6 +172,9 @@ class AutoRoundBackend:
         work_weights, online_transforms, fused_records = maybe_apply_unit_rotation(
             unit, weights, calib_inputs, primary_cfg.transform, head_dim=head_dim
         )
+        unit_weights = kwargs.get("unit_weights") or work_weights
+        eff_online = online_transforms or list(kwargs.get("unit_online_transforms") or ())
+        precomputed_ctx: dict[str, Any] = {}
 
         out_tensors: dict[str, torch.Tensor] = {}
         module_configs: list[tuple[str, ResolvedModuleConfig]] = []
@@ -198,8 +201,12 @@ class AutoRoundBackend:
             stem = key[: -len(".weight")]
             module_configs.append((stem, cfg))
             expert_id = extract_expert_id(key)
-            base_x, is_dead = slice_expert_activations(calib_inputs, expert_id)
-            act_x = None if is_dead else compute_module_calibration_input(key, base_x, work_weights)
+            _, is_dead = slice_expert_activations(calib_inputs, expert_id)
+            act_x = resolve_backend_calibration_input(
+                key, calib_inputs, unit_weights, eff_online, unit.name, expert_id, is_dead, kwargs, precomputed_ctx
+            )
+            if act_x is not None and int(act_x.shape[-1]) != int(tensor.shape[1]):
+                act_x = None
 
             if is_dead or empty_global_calib or act_x is None or act_x.numel() == 0:
                 if not is_dead and empty_global_calib and expert_id is None and not warnings:
@@ -237,11 +244,12 @@ class AutoRoundBackend:
                 )
 
             group_scheme = entries[0][2].scheme
-            group_calib_x = (
-                calib_inputs.hidden_states.to(device=target_device)
-                if calib_inputs is not None
-                else entries[0][3].to(device=target_device)
-            )
+            first_dim = int(entries[0][3].shape[-1])
+            same_dim = all(int(e[3].shape[-1]) == first_dim for e in entries)
+            if calib_inputs is not None and (not same_dim or int(calib_inputs.hidden_states.shape[-1]) == first_dim):
+                group_calib_x = calib_inputs.hidden_states.to(device=target_device)
+            else:
+                group_calib_x = entries[0][3].to(device=target_device)
             ar_kwargs = _build_autoround_kwargs(group_scheme, auto_round_cls, group_calib_x)
             ar = auto_round_cls(wrapper, **ar_kwargs)
             ar_result = ar.quantize()
@@ -306,6 +314,8 @@ class AutoRoundBackend:
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             is_mla=is_mla,
+            kv_lora_rank=kwargs.get("kv_lora_rank"),
+            qk_rope_head_dim=kwargs.get("qk_rope_head_dim"),
         )
         out_tensors.update(kv_tensors)
         warnings.extend(kv_warnings)

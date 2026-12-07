@@ -17,6 +17,11 @@ import torch
 import torch.distributed as dist
 import yaml
 
+from quantools.backends.native_rtn import (
+    compute_moe_router_indices,
+    maybe_apply_unit_rotation,
+    maybe_calibrate_kv_cache,
+)
 from quantools.backends.registry import DEFAULT_REGISTRY
 from quantools.diagnostics.policy import (
     AnomalyDecision,
@@ -392,7 +397,7 @@ def _build_unit_cfg_map(
 def _present_unit_refs(unit: LayerUnit, weights: dict[str, torch.Tensor]) -> list[TensorRef]:
     refs = list(unit.tensor_refs.values())
     for exp_refs in unit.moe_experts.values():
-        if any(k in weights for k in exp_refs):
+        if any(k in weights or f"{_weight_stem(k)}.weight" in weights for k in exp_refs):
             refs.extend(exp_refs.values())
     return refs
 
@@ -446,6 +451,67 @@ def _merge_unit_results(unit: LayerUnit, parts: list[QuantizedUnitResult]) -> Qu
     )
 
 
+def _validate_recipe_against_topology(
+    recipe: Recipe,
+    topo: ModelTopology,
+    loader: LazyShardLoader | None,
+    dist_ctx: DistContext,
+) -> None:
+    """Fail fast on invalid recipe/source combinations before streaming."""
+    err_box: list[str | None] = [None]
+    if not dist_ctx.is_distributed or dist_ctx.rank == 0:
+        try:
+            s0 = recipe.stage0_transform
+            if s0 is not None:
+                if s0.mode == "online_only":
+                    raise ValueError(
+                        "Stage-0 global R1 does not support mode='online_only'; "
+                        "use mode='offline_only' or 'auto_fuse_or_online'."
+                    )
+                if s0.method == "spinquant":
+                    raise ValueError(
+                        "Stage-0 global R1 does not support method='spinquant'; "
+                        "use method='hadamard' or 'quarot'."
+                    )
+                for unit in topo.units:
+                    if unit.kind == "mtp":
+                        continue
+                    refs = list(unit.tensor_refs.values())
+                    for exp_refs in unit.moe_experts.values():
+                        refs.extend(exp_refs.values())
+                    for ref in refs:
+                        if ref.source_format in _PLAIN_FLOAT_FORMATS:
+                            continue
+                        cfg = resolve_unit_config(recipe, unit.name, _weight_stem(ref.key))
+                        if cfg.scheme.ignore and cfg.ignore_mode == "preserve_source":
+                            raise ValueError(
+                                f"Stage-0 global R1 cannot combine with preserve_source on quantized input "
+                                f"{ref.key!r} ({ref.source_format}); use ignore_mode: upcast_bf16"
+                            )
+                if topo.tie_word_embeddings and loader is not None:
+                    fn_unit = next((u for u in topo.units if u.kind == "final_norm"), None)
+                    if fn_unit is not None:
+                        fn_w = loader.load_unit_tensors(fn_unit, decode=True)
+                        for k, w in fn_w.items():
+                            if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight", ".weight")):
+                                if not torch.allclose(
+                                    w.to(torch.float32),
+                                    torch.ones_like(w, dtype=torch.float32),
+                                    atol=1e-5,
+                                ):
+                                    raise ValueError(
+                                        "Stage-0 global R1 with non-unit final_norm weight cannot fold into tied "
+                                        "lm_head without mutating embed_tokens; untie lm_head or omit stage0_transform."
+                                    )
+        except ValueError as exc:
+            err_box[0] = str(exc)
+
+    if dist_ctx.is_distributed and dist_ctx.world_size > 1:
+        dist.broadcast_object_list(err_box, src=0)
+    if err_box[0] is not None:
+        raise ValueError(err_box[0])
+
+
 def _run_backends_on_unit(
     unit: LayerUnit,
     work_weights: dict[str, torch.Tensor],
@@ -456,15 +522,22 @@ def _run_backends_on_unit(
 ) -> QuantizedUnitResult:
     primary_cfg = unit_cfg_map[unit.name]
     eff_calib = None if (unit.kind == "embed" and calib_inputs is not None and not calib_inputs.hidden_states.is_floating_point()) else calib_inputs
+    topo_kwargs: dict[str, Any] = {
+        "num_kv_heads": topo.num_kv_heads,
+        "head_dim": topo.head_dim,
+        "is_mla": topo.is_mla,
+        "num_attention_heads": topo.num_attention_heads,
+        "kv_lora_rank": topo.kv_lora_rank,
+        "qk_nope_head_dim": topo.qk_nope_head_dim,
+        "qk_rope_head_dim": topo.qk_rope_head_dim,
+        "v_head_dim": topo.v_head_dim,
+    }
 
     backends_by_key: dict[str, list[str]] = {}
-    aux_keys: list[str] = []
     for key, t in work_weights.items():
         if key.endswith(".weight") and t.ndim == 2:
             bname = unit_cfg_map.get(_weight_stem(key), primary_cfg).scheme.backend
             backends_by_key.setdefault(bname, []).append(key)
-        else:
-            aux_keys.append(key)
 
     if len(backends_by_key) <= 1:
         bname = next(iter(backends_by_key), primary_cfg.scheme.backend)
@@ -475,44 +548,71 @@ def _run_backends_on_unit(
             eff_calib,
             unit_cfg_map,
             dist_ctx=dist_ctx,
-            num_kv_heads=topo.num_kv_heads,
-            head_dim=topo.head_dim,
-            is_mla=topo.is_mla,
+            **topo_kwargs,
         )
+
+    # Apply unit-level rotation & KV calibration once on the full unit before splitting by backend.
+    rot_weights, unit_online, unit_fused = maybe_apply_unit_rotation(
+        unit, work_weights, eff_calib, primary_cfg.transform, head_dim=topo.head_dim
+    )
+    kv_tensors, kv_scheme, kv_warnings = maybe_calibrate_kv_cache(
+        unit,
+        rot_weights,
+        eff_calib,
+        primary_cfg.kv_cache,
+        num_kv_heads=topo.num_kv_heads,
+        head_dim=topo.head_dim,
+        is_mla=topo.is_mla,
+        kv_lora_rank=topo.kv_lora_rank,
+        qk_rope_head_dim=topo.qk_rope_head_dim,
+    )
+
+    backends_by_key = {}
+    aux_keys: list[str] = []
+    for key, t in rot_weights.items():
+        if key.endswith(".weight") and t.ndim == 2:
+            bname = unit_cfg_map.get(_weight_stem(key), primary_cfg).scheme.backend
+            backends_by_key.setdefault(bname, []).append(key)
+        else:
+            aux_keys.append(key)
 
     parts: list[QuantizedUnitResult] = []
     primary_backend = primary_cfg.scheme.backend
     ordered_backends = ([primary_backend] if primary_backend in backends_by_key else []) + [
         b for b in backends_by_key if b != primary_backend
     ]
+    no_rot_kv_cfg_map = {
+        k: v.model_copy(update={"transform": None, "kv_cache": None})
+        for k, v in unit_cfg_map.items()
+    }
     for idx, bname in enumerate(ordered_backends):
-        sub_weights = {k: work_weights[k] for k in backends_by_key[bname]}
+        sub_weights = {k: rot_weights[k] for k in backends_by_key[bname]}
         if idx == 0:
             for k in aux_keys:
-                sub_weights[k] = work_weights[k]
-        # Only primary partition applies rotation/KV calibration once.
-        sub_cfg_map = (
-            unit_cfg_map
-            if idx == 0
-            else {
-                k: v.model_copy(update={"transform": None, "kv_cache": None})
-                for k, v in unit_cfg_map.items()
-            }
-        )
+                sub_weights[k] = rot_weights[k]
         backend = DEFAULT_REGISTRY.get(bname)
         parts.append(
             backend.quantize_unit(
                 unit,
                 sub_weights,
                 eff_calib,
-                sub_cfg_map,
+                no_rot_kv_cfg_map,
                 dist_ctx=dist_ctx,
-                num_kv_heads=topo.num_kv_heads,
-                head_dim=topo.head_dim,
-                is_mla=topo.is_mla,
+                unit_weights=rot_weights,
+                unit_online_transforms=unit_online,
+                **topo_kwargs,
             )
         )
-    return _merge_unit_results(unit, parts)
+    merged = _merge_unit_results(unit, parts)
+    merged.tensors.update(kv_tensors)
+    if merged.kv_scheme is None and kv_scheme is not None:
+        merged.kv_scheme = kv_scheme
+    merged.online_transforms = list(unit_online) + list(merged.online_transforms)
+    merged.fused_records = list(unit_fused) + list(merged.fused_records)
+    for w in kv_warnings:
+        if w not in merged.warnings:
+            merged.warnings.append(w)
+    return merged
 
 
 def _strip_module_keys(tensors: dict[str, torch.Tensor], stem: str) -> None:
@@ -706,6 +806,84 @@ def _resolve_tied_weight(
     return None
 
 
+def _resolve_final_norm_weight(
+    topo: ModelTopology,
+    loader: LazyShardLoader | None,
+    norm_cache: dict[str, torch.Tensor],
+    device: torch.device,
+) -> torch.Tensor | None:
+    if norm_cache:
+        return next(iter(norm_cache.values())).to(device)
+    if loader is not None:
+        fn_unit = next((u for u in topo.units if u.kind == "final_norm"), None)
+        if fn_unit is not None:
+            fn_w = loader.load_unit_tensors(fn_unit, decode=True, device=device)
+            for k, v in fn_w.items():
+                if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight", ".weight")):
+                    norm_cache[k] = v.detach().cpu()
+                    return v.to(device)
+    return None
+
+
+def _prescatter_rank0_lm_context(
+    topo: ModelTopology,
+    loader: LazyShardLoader | None,
+    dist_ctx: DistContext,
+    unit_names: list[str],
+    tied_cache: dict[str, torch.Tensor],
+    norm_cache: dict[str, torch.Tensor],
+    *,
+    need_norm: bool,
+) -> None:
+    if not dist_ctx.is_distributed or dist_ctx.world_size <= 1:
+        return
+    lm_unit = next((u for u in topo.units if u.kind == "lm_head"), None)
+    if lm_unit is None or lm_unit.name not in unit_names:
+        return
+    owner_r = next(
+        (r for r in range(dist_ctx.world_size) if lm_unit.name in partition_layers(unit_names, dist_ctx.world_size, r)),
+        None,
+    )
+    if owner_r is None or owner_r == 0:
+        return
+
+    need_tied = lm_unit.tied_to is not None
+    need_fn = need_norm and not topo.tie_word_embeddings
+    if not need_tied and not need_fn:
+        return
+
+    if dist_ctx.rank == 0:
+        payload: dict[str, torch.Tensor] = {}
+        if need_tied and lm_unit.tied_to is not None:
+            tw = _resolve_tied_weight(lm_unit, topo, loader, tied_cache, dist_ctx.device)
+            if tw is not None:
+                payload[f"__tied__::{lm_unit.tied_to}"] = tw
+        if need_fn:
+            fnw = _resolve_final_norm_weight(topo, loader, norm_cache, dist_ctx.device)
+            if fnw is not None:
+                payload["__norm__::final_norm"] = fnw
+        _send_tensor_dict(payload, dst=owner_r, device=dist_ctx.device)
+    elif dist_ctx.rank == owner_r:
+        recvd = _recv_tensor_dict(src=0, device=dist_ctx.device)
+        for k, v in recvd.items():
+            if k.startswith("__tied__::"):
+                tied_cache[k[len("__tied__::") :]] = v.detach().cpu()
+            elif k.startswith("__norm__::"):
+                norm_cache[k[len("__norm__::") :]] = v.detach().cpu()
+
+
+def _topo_fwd_kwargs(topo: ModelTopology) -> dict[str, Any]:
+    return {
+        "num_attention_heads": topo.num_attention_heads,
+        "kv_lora_rank": topo.kv_lora_rank,
+        "qk_nope_head_dim": topo.qk_nope_head_dim,
+        "qk_rope_head_dim": topo.qk_rope_head_dim,
+        "v_head_dim": topo.v_head_dim,
+        "num_experts_per_tok": topo.num_experts_per_tok,
+        "fold_final_norm": (not topo.tie_word_embeddings),
+    }
+
+
 def _populate_missing_cache(
     engine: LayerStreamingEngine,
     loader: LazyShardLoader | None,
@@ -713,13 +891,20 @@ def _populate_missing_cache(
     calib_tokens: torch.Tensor,
     target_units: set[str],
     tied_cache: dict[str, torch.Tensor],
+    norm_cache: dict[str, torch.Tensor] | None = None,
 ) -> None:
     topo = engine.topology
     missing_indices = [i for i, u in enumerate(topo.units) if u.name in target_units and u.name not in engine.cache]
+    if engine.dist_ctx.is_distributed and engine.dist_ctx.world_size > 1:
+        all_missing: list[list[int] | None] = [None] * engine.dist_ctx.world_size
+        dist.all_gather_object(all_missing, missing_indices)
+        missing_indices = sorted({idx for part in all_missing if part for idx in part})
     if not missing_indices:
         return
     max_idx = max(missing_indices)
     prefix_names = {u.name for u in topo.units[: max_idx + 1]}
+    eff_norm_cache = norm_cache if norm_cache is not None else {}
+    fwd_kwargs = _topo_fwd_kwargs(topo)
 
     def _cache_fill_fn(
         unit: LayerUnit,
@@ -730,7 +915,16 @@ def _populate_missing_cache(
             for k, v in weights.items():
                 if k.endswith(".weight"):
                     tied_cache[k] = v.detach().cpu()
+        elif unit.kind == "final_norm":
+            for k, v in weights.items():
+                if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight", ".weight")):
+                    eff_norm_cache[k] = v.detach().cpu()
         tied_w = _resolve_tied_weight(unit, topo, loader, tied_cache, batch.hidden_states.device)
+        fn_w = (
+            _resolve_final_norm_weight(topo, loader, eff_norm_cache, batch.hidden_states.device)
+            if (unit.kind == "lm_head" and recipe.stage0_transform is not None)
+            else None
+        )
         with torch.no_grad():
             out_b, _ = _run_unit_forward(
                 unit,
@@ -743,6 +937,8 @@ def _populate_missing_cache(
                 run_quantized=False,
                 dist_ctx=(engine.dist_ctx if engine.forward_mode == "layer_stream" else None),
                 tied_embed_weight=tied_w,
+                final_norm_weight=fn_w,
+                **fwd_kwargs,
             )
         return out_b, None
 
@@ -784,8 +980,11 @@ def _run_quantize_pipeline(
 
     cache_dir = recipe_dir / ".act_cache"
     topo, loader, transport, cache, profiler, engine = _build_engine(model_dir, recipe, dist_ctx, cache_dir)
+    _validate_recipe_against_topology(recipe, topo, loader, dist_ctx)
     source_config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    exporter = ShardExporter(output_dir, source_config) if dist_ctx.rank == 0 else None
+    is_pp_dist = engine.forward_mode == "pp" and dist_ctx.is_distributed and dist_ctx.world_size > 1
+    is_pp_shared_posix = is_pp_dist and transport.mode == "shared_posix"
+    exporter = ShardExporter(output_dir, source_config) if (dist_ctx.rank == 0 or is_pp_shared_posix) else None
 
     selected_units: set[str] | None = None
     if layers is not None:
@@ -796,15 +995,25 @@ def _run_quantize_pipeline(
 
     calib_tokens = load_calibration_tokens(recipe.calib_data, model_dir, max_samples=recipe.calib_samples)
     tied_cache: dict[str, torch.Tensor] = {}
+    final_norm_cache: dict[str, torch.Tensor] = {}
+    fwd_kwargs = _topo_fwd_kwargs(topo)
 
     if selected_units is not None:
-        _populate_missing_cache(engine, loader, recipe, calib_tokens, selected_units, tied_cache)
+        _populate_missing_cache(engine, loader, recipe, calib_tokens, selected_units, tied_cache, final_norm_cache)
 
-    is_pp_dist = engine.forward_mode == "pp" and dist_ctx.is_distributed and dist_ctx.world_size > 1
     pp_raw_by_unit: dict[str, dict[str, torch.Tensor]] = {}
     pp_local_outputs: dict[str, dict[str, torch.Tensor]] = {}
     if is_pp_dist and transport.mode == "rank0_scatter_gather":
         all_names = [u.name for u in topo.units]
+        _prescatter_rank0_lm_context(
+            topo,
+            loader,
+            dist_ctx,
+            all_names,
+            tied_cache,
+            final_norm_cache,
+            need_norm=(recipe.stage0_transform is not None),
+        )
         for other_r in range(1, dist_ctx.world_size):
             stage_names = set(partition_layers(all_names, dist_ctx.world_size, other_r))
             for u in topo.units:
@@ -833,22 +1042,36 @@ def _run_quantize_pipeline(
             for k, v in weights.items():
                 if k.endswith(".weight"):
                     tied_cache[k] = v.detach().cpu()
+        elif unit.kind == "final_norm":
+            for k, v in weights.items():
+                if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight", ".weight")):
+                    final_norm_cache[k] = v.detach().cpu()
 
         tied_w = _resolve_tied_weight(unit, topo, loader, tied_cache, batch.hidden_states.device)
-        # Forward quantized activations for downstream units (or final logits).
-        with torch.no_grad():
-            out_batch, _ = _run_unit_forward(
-                unit,
-                weights,
-                batch,
-                recipe,
-                num_kv_heads=topo.num_kv_heads,
-                head_dim=topo.head_dim,
-                collect_metrics=False,
-                run_quantized=True,
-                dist_ctx=(dist_ctx if engine.forward_mode == "layer_stream" else None),
-                tied_embed_weight=tied_w,
-            )
+        fn_w = (
+            _resolve_final_norm_weight(topo, loader, final_norm_cache, batch.hidden_states.device)
+            if (unit.kind == "lm_head" and recipe.stage0_transform is not None)
+            else None
+        )
+        # Skip full lm_head forward logits allocation when lm_head is the terminal unit in quantize.
+        if unit.kind == "lm_head" and unit.name == topo.units[-1].name:
+            out_batch = batch
+        else:
+            with torch.no_grad():
+                out_batch, _ = _run_unit_forward(
+                    unit,
+                    weights,
+                    batch,
+                    recipe,
+                    num_kv_heads=topo.num_kv_heads,
+                    head_dim=topo.head_dim,
+                    collect_metrics=False,
+                    run_quantized=True,
+                    dist_ctx=(dist_ctx if engine.forward_mode == "layer_stream" else None),
+                    tied_embed_weight=tied_w,
+                    final_norm_weight=fn_w,
+                    **fwd_kwargs,
+                )
 
         work_weights = dict(weights)
         s0_online: list[dict[str, Any]] = []
@@ -857,11 +1080,26 @@ def _run_quantize_pipeline(
             s0_calib = batch.hidden_states if batch.hidden_states.is_floating_point() else None
             if unit.kind == "lm_head" and unit.tied_to is not None:
                 s0_in = {unit.tied_to: tied_w} if tied_w is not None else {}
-                s0_res = apply_unit_rotation(unit, s0_in, s0_calib, recipe.stage0_transform, head_dim=topo.head_dim)
+                s0_res = apply_unit_rotation(
+                    unit,
+                    s0_in,
+                    s0_calib,
+                    recipe.stage0_transform,
+                    head_dim=topo.head_dim,
+                    final_norm_weight=fn_w,
+                )
                 s0_online = s0_res.online_transforms
                 s0_fused = s0_res.fused_records
             else:
-                s0_res = apply_unit_rotation(unit, work_weights, s0_calib, recipe.stage0_transform, head_dim=topo.head_dim)
+                s0_res = apply_unit_rotation(
+                    unit,
+                    work_weights,
+                    s0_calib,
+                    recipe.stage0_transform,
+                    head_dim=topo.head_dim,
+                    final_norm_weight=fn_w,
+                    fold_final_norm=(not topo.tie_word_embeddings),
+                )
                 work_weights = s0_res.weights
                 s0_online = s0_res.online_transforms
                 s0_fused = s0_res.fused_records
@@ -884,18 +1122,73 @@ def _run_quantize_pipeline(
                 with profiler.record(unit.name, "io_decode"):
                     raw_weights = transport.fetch_unit_weights(loader, unit, assigned, decode=False)
 
-        # For tied lm_head SpinQuant rotation, pass tied weight temporarily without keeping duplicate weight key.
-        had_tied_only = unit.kind == "lm_head" and unit.tied_to is not None and not work_weights
-        if had_tied_only and tied_w is not None and primary_cfg.transform is not None:
-            work_weights[unit.tied_to] = tied_w  # type: ignore[index]
+        backend_batch = batch
+        if (
+            unit.kind == "decoder"
+            and unit.moe_experts
+            and batch.router_indices is None
+            and batch.hidden_states.is_floating_point()
+            and batch.hidden_states.numel() > 0
+        ):
+            r_indices = compute_moe_router_indices(
+                work_weights,
+                batch.hidden_states,
+                expert_ids=sorted(unit.moe_experts.keys()),
+                top_k=topo.num_experts_per_tok,
+                num_kv_heads=topo.num_kv_heads,
+                head_dim=topo.head_dim,
+                is_mla=topo.is_mla,
+                num_attention_heads=topo.num_attention_heads,
+                kv_lora_rank=topo.kv_lora_rank,
+                qk_nope_head_dim=topo.qk_nope_head_dim,
+                qk_rope_head_dim=topo.qk_rope_head_dim,
+                v_head_dim=topo.v_head_dim,
+            )
+            if r_indices is not None:
+                backend_batch = ActivationBatch(
+                    hidden_states=batch.hidden_states,
+                    attention_mask=batch.attention_mask,
+                    position_ids=batch.position_ids,
+                    router_indices=r_indices,
+                )
 
-        q_res = _run_backends_on_unit(unit, work_weights, batch, unit_cfg_map, dist_ctx, topo)
-        if had_tied_only and unit.tied_to is not None:
-            q_res.tensors.pop(unit.tied_to, None)
-
-        if s0_online or s0_fused:
-            q_res.online_transforms = list(s0_online) + list(q_res.online_transforms)
-            q_res.fused_records = list(s0_fused) + list(q_res.fused_records)
+        if unit.kind == "lm_head" and unit.tied_to is not None and not work_weights:
+            rot_online = list(s0_online)
+            rot_fused = list(s0_fused)
+            extra_tensors: dict[str, torch.Tensor] = {}
+            if primary_cfg.transform is not None:
+                rot_in: dict[str, torch.Tensor] = {}
+                if tied_w is not None:
+                    eff_tied = tied_w
+                    if recipe.stage0_transform is not None:
+                        emb_dummy = LayerUnit(index=0, name="model.embed_tokens", kind="embed")
+                        eff_tied = apply_unit_rotation(
+                            emb_dummy,
+                            {unit.tied_to: tied_w},
+                            None,
+                            recipe.stage0_transform,
+                            head_dim=topo.head_dim,
+                        ).weights[unit.tied_to]
+                    rot_in[unit.tied_to] = eff_tied
+                calib_t = batch.hidden_states if batch.hidden_states.is_floating_point() else None
+                loc_res = apply_unit_rotation(
+                    unit, rot_in, calib_t, primary_cfg.transform, head_dim=topo.head_dim
+                )
+                extra_tensors = {k: v for k, v in loc_res.weights.items() if k != unit.tied_to}
+                rot_online.extend(loc_res.online_transforms)
+                rot_fused.extend(loc_res.fused_records)
+            q_res = QuantizedUnitResult(
+                unit_name=unit.name,
+                tensors=extra_tensors,
+                config_groups=[],
+                online_transforms=rot_online,
+                fused_records=rot_fused,
+            )
+        else:
+            q_res = _run_backends_on_unit(unit, work_weights, backend_batch, unit_cfg_map, dist_ctx, topo)
+            if s0_online or s0_fused:
+                q_res.online_transforms = list(s0_online) + list(q_res.online_transforms)
+                q_res.fused_records = list(s0_fused) + list(q_res.fused_records)
 
         if raw_weights is not None:
             for ref in _present_unit_refs(unit, weights):
@@ -907,8 +1200,10 @@ def _run_quantize_pipeline(
                 if ref.source_format in _PLAIN_FLOAT_FORMATS and has_rot:
                     continue
                 _strip_module_keys(q_res.tensors, stem)
-                for raw_key in (ref.key, ref.scale_key, ref.global_scale_key, f"{stem}.weight_shape"):
-                    if raw_key is not None and raw_key in raw_weights:
+                seen_raw: set[str] = set()
+                for raw_key in (ref.key, ref.scale_key, ref.global_scale_key, ref.shape_key, f"{stem}.weight_shape"):
+                    if raw_key is not None and raw_key not in seen_raw and raw_key in raw_weights:
+                        seen_raw.add(raw_key)
                         q_res.tensors[raw_key] = raw_weights[raw_key]
                 _ensure_ignored_group(q_res, unit.name, stem, mcfg)
                 if q_res.ignore_mode is None:
@@ -916,6 +1211,10 @@ def _run_quantize_pipeline(
 
         with profiler.record(unit.name, "export"):
             formatted_tensors, formatted_meta = format_unit_tensors(q_res)
+            if is_pp_shared_posix:
+                assert exporter is not None
+                exporter.write_unit_shard(unit.name, formatted_tensors, formatted_meta)
+                return out_batch, None
             if is_pp_dist:
                 if dist_ctx.rank == 0 and exporter is not None:
                     exporter.write_unit_shard(unit.name, formatted_tensors, formatted_meta)
@@ -944,7 +1243,9 @@ def _run_quantize_pipeline(
         prefetch=True,
     )
 
-    if is_pp_dist:
+    if is_pp_shared_posix:
+        dist.barrier()
+    elif is_pp_dist:
         all_names = [u.name for u in topo.units]
         for other_r in range(1, dist_ctx.world_size):
             stage_names = set(partition_layers(all_names, dist_ctx.world_size, other_r))
@@ -1019,9 +1320,11 @@ def _compute_after_report(
     dist_ctx: DistContext,
 ) -> DiagnosticReport:
     model_dir = Path(updated_recipe.model_path)
-    topo, loader, _, cache, _, engine = _build_engine(
+    topo, loader, transport, cache, _, engine = _build_engine(
         model_dir, updated_recipe, dist_ctx, run_dir / ".act_cache"
     )
+    del cache
+    _validate_recipe_against_topology(updated_recipe, topo, loader, dist_ctx)
     calib_tokens = load_calibration_tokens(
         updated_recipe.calib_data, model_dir, max_samples=updated_recipe.calib_samples
     )
@@ -1032,12 +1335,30 @@ def _compute_after_report(
 
     # For large models, only re-probe hot-swapped units from cached inputs.
     units_by_name = {u.name: u for u in topo.units}
-    target_set = set(changed_units)
+    lp_units = [u for u in changed_units if u in units_by_name]
+    target_set = set(lp_units)
     tied_cache: dict[str, torch.Tensor] = {}
-    _populate_missing_cache(engine, loader, updated_recipe, calib_tokens, target_set, tied_cache)
+    norm_cache: dict[str, torch.Tensor] = {}
+    _populate_missing_cache(engine, loader, updated_recipe, calib_tokens, target_set, tied_cache, norm_cache)
+    if transport.mode == "rank0_scatter_gather":
+        _prescatter_rank0_lm_context(
+            topo,
+            loader,
+            dist_ctx,
+            lp_units,
+            tied_cache,
+            norm_cache,
+            need_norm=(updated_recipe.stage0_transform is not None),
+        )
+    fwd_kwargs = _topo_fwd_kwargs(topo)
 
     def _probe_fn(unit: LayerUnit, weights: dict[str, torch.Tensor], batch: ActivationBatch) -> Any:
         tied_w = _resolve_tied_weight(unit, topo, loader, tied_cache, batch.hidden_states.device)
+        fn_w = (
+            _resolve_final_norm_weight(topo, loader, norm_cache, batch.hidden_states.device)
+            if (unit.kind == "lm_head" and updated_recipe.stage0_transform is not None)
+            else None
+        )
         with torch.no_grad():
             _, metrics = _run_unit_forward(
                 unit,
@@ -1048,12 +1369,14 @@ def _compute_after_report(
                 head_dim=topo.head_dim,
                 collect_metrics=True,
                 run_quantized=False,
-                dist_ctx=(dist_ctx if engine.forward_mode == "layer_stream" else None),
+                dist_ctx=None,
                 tied_embed_weight=tied_w,
+                final_norm_weight=fn_w,
+                **fwd_kwargs,
             )
         return metrics
 
-    probed = engine.run_layer_parallel(loader, [u for u in changed_units if u in units_by_name], _probe_fn)
+    probed = engine.run_layer_parallel(loader, lp_units, _probe_fn)
     updated_metrics = [probed.get(m.unit_name, m) for m in before_report.unit_metrics]
     return DiagnosticReport(
         unit_metrics=updated_metrics,
@@ -1061,6 +1384,65 @@ def _compute_after_report(
         topk_e2e=before_report.topk_e2e,
         metadata=before_report.metadata,
     )
+
+
+def _save_decisions(run_dir: Path, decisions: list[AnomalyDecision]) -> None:
+    payload = [
+        {
+            "unit_name": d.unit_name,
+            "reason": d.reason,
+            "anomaly_type": d.anomaly_type,
+            "action_summary": d.action_summary,
+            "override": d.override.model_dump(mode="json", exclude_unset=True),
+        }
+        for d in decisions
+    ]
+    (run_dir / "decisions.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _load_decisions(run_dir: Path, recipe: Recipe) -> list[AnomalyDecision]:
+    dec_path = run_dir / "decisions.json"
+    if dec_path.is_file():
+        raw = json.loads(dec_path.read_text(encoding="utf-8"))
+        return [
+            AnomalyDecision(
+                unit_name=str(item["unit_name"]),
+                reason=str(item["reason"]),
+                anomaly_type=item["anomaly_type"],
+                action_summary=str(item["action_summary"]),
+                override=OverrideRule.model_validate(item["override"]),
+            )
+            for item in raw
+        ]
+    # Reconstruct fallback decisions from persisted recipe overrides if decisions.json is absent.
+    rebuilt: list[AnomalyDecision] = []
+    for rule in recipe.overrides:
+        if not rule.reason:
+            continue
+        atype = "eval_drop_fallback" if "Round " in rule.reason else (
+            "high_mu_ratio" if rule.transform is not None else "high_weight_err"
+        )
+        action = rule.reason.split("->", 1)[-1].strip() if "->" in rule.reason else rule.reason
+        rebuilt.append(
+            AnomalyDecision(
+                unit_name=rule.pattern,
+                reason=rule.reason,
+                anomaly_type=atype,  # type: ignore[arg-type]
+                action_summary=action,
+                override=rule,
+            )
+        )
+    return rebuilt
+
+
+def _merge_decisions(
+    prev: list[AnomalyDecision],
+    incoming: list[AnomalyDecision],
+) -> list[AnomalyDecision]:
+    by_unit: dict[str, AnomalyDecision] = {d.unit_name: d for d in prev}
+    for d in incoming:
+        by_unit[d.unit_name] = d
+    return list(by_unit.values())
 
 
 def _run_diagnose_pipeline(
@@ -1073,6 +1455,7 @@ def _run_diagnose_pipeline(
     topo, loader, _, _, profiler, engine = _build_engine(
         model_dir, base_recipe, dist_ctx, out_dir / ".act_cache"
     )
+    _validate_recipe_against_topology(base_recipe, topo, loader, dist_ctx)
     del topo
     calib_tokens = load_calibration_tokens(
         base_recipe.calib_data, model_dir, max_samples=base_recipe.calib_samples
@@ -1082,8 +1465,10 @@ def _run_diagnose_pipeline(
 
     if dist_ctx.rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "after_metrics.json").unlink(missing_ok=True)
         report.save_json(out_dir / "metrics.json")
         profiler.save_json(out_dir / "profiler.json")
+        _save_decisions(out_dir, decisions)
         comments = build_recipe_comments(decisions)
         save_recipe(adaptive_recipe, out_dir / "recipe.yaml", comments=comments)
         render_diagnostic_charts(report, decisions, out_dir, profiler_summary=profiler.summary())
@@ -1161,18 +1546,26 @@ def _run_feedback_step(
     current_recipe, latest_round = _load_latest_recipe_in_run_dir(run_dir)
     next_round = latest_round + 1
 
+    prev_decisions = _load_decisions(run_dir, current_recipe)
+    after_metrics_path = run_dir / "after_metrics.json"
+    prev_after_report = (
+        DiagnosticReport.load_json(after_metrics_path) if after_metrics_path.is_file() else None
+    )
+
     updated_recipe, changed_units, decisions = apply_eval_feedback(
         current_recipe, report, eval_results, round_idx=next_round
     )
+    merged_decisions = _merge_decisions(prev_decisions, decisions) if decisions else prev_decisions
 
     round_recipe_path = run_dir / f"recipe_round{next_round}.yaml"
     if dist_ctx.rank == 0 and changed_units:
         save_recipe(updated_recipe, round_recipe_path, comments=build_recipe_comments(decisions))
+        _save_decisions(run_dir, merged_decisions)
 
     if dist_ctx.is_distributed and dist_ctx.world_size > 1:
         dist.barrier()
 
-    after_report: DiagnosticReport | None = None
+    after_report: DiagnosticReport | None = prev_after_report
     validation_ok = True
     if auto_patch and changed_units:
         output_dir, val_report, _ = _run_quantize_pipeline(
@@ -1185,14 +1578,18 @@ def _run_feedback_step(
         validation_ok = val_report.ok
         if dist_ctx.rank == 0:
             _print_validation(val_report, output_dir)
-        after_report = _compute_after_report(run_dir, updated_recipe, report, changed_units, dist_ctx)
+        after_report = _compute_after_report(
+            run_dir, updated_recipe, prev_after_report or report, changed_units, dist_ctx
+        )
+        if dist_ctx.rank == 0 and after_report is not None:
+            after_report.save_json(after_metrics_path)
 
     if dist_ctx.rank == 0:
         prof_path = run_dir / "profiler.json"
         prof_summary = json.loads(prof_path.read_text(encoding="utf-8")) if prof_path.is_file() else None
         render_diagnostic_charts(
             report,
-            decisions,
+            merged_decisions,
             run_dir,
             profiler_summary=prof_summary,
             before_after_report=after_report,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from dataclasses import dataclass, field
 from typing import Any
@@ -138,6 +139,39 @@ def apply_block_hadamard(
     if x.ndim < 1:
         raise ValueError(f"Expected tensor with at least 1 dimension, got shape {tuple(x.shape)}")
     return _apply_block_matrix(x, block_size=block_size, seed=seed, dim=-1, transpose=inverse)
+
+
+def apply_online_transforms(
+    x: torch.Tensor,
+    targets: set[str],
+    location: str,
+    weights: Mapping[str, torch.Tensor],
+    online_transforms: list[dict[str, Any]],
+) -> torch.Tensor:
+    """Apply matching online Hadamard or orthogonal transforms to an activation/weight tensor."""
+    out = x
+    orig_dtype = x.dtype
+    for tr in online_transforms:
+        if tr.get("target") not in targets or tr.get("location") != location:
+            continue
+        ttype = tr.get("type")
+        if ttype == "hadamard":
+            out = apply_block_hadamard(
+                out,
+                block_size=int(tr["block_size"]),
+                seed=tr.get("sign_seed"),
+                inverse=bool(tr.get("inverse", False)),
+            )
+        elif ttype == "orthogonal":
+            w_key = tr.get("weight_key")
+            if w_key and w_key in weights:
+                r_mat = weights[w_key].to(device=out.device, dtype=torch.float32)
+                if tr.get("inverse", False):
+                    r_mat = r_mat.T
+                out = (out.to(torch.float32) @ r_mat).to(
+                    dtype=orig_dtype if orig_dtype.is_floating_point else torch.float32
+                )
+    return out
 
 
 def _ste_sym_fake_quant(z: torch.Tensor, qmax: float) -> torch.Tensor:
@@ -297,32 +331,40 @@ def _apply_stage0_global_rotation(
     out_weights: dict[str, torch.Tensor],
     calib_inputs: torch.Tensor | None,
     cfg: TransformConfig,
+    *,
+    final_norm_weight: torch.Tensor | None = None,
+    fold_final_norm: bool = False,
 ) -> RotationResult:
+    if cfg.mode == "online_only":
+        raise ValueError(
+            "Stage-0 global R1 does not support mode='online_only'; "
+            "Stage-0 R1 is an offline residual-stream transform (use mode='offline_only' or 'auto_fuse_or_online')."
+        )
+    if cfg.method == "spinquant":
+        raise ValueError(
+            "Stage-0 global R1 does not support method='spinquant'; "
+            "Phase 1 SpinQuant is strictly unit_local block optimization (use method='hadamard' or 'quarot')."
+        )
+
     # Tied lm_head under Stage-0 R1 inherits E @ R1 from embed_tokens; never double-rotate or fail offline_only.
     if unit.tied_to is not None:
+        if final_norm_weight is not None:
+            is_unit_norm = torch.allclose(
+                final_norm_weight.to(torch.float32),
+                torch.ones_like(final_norm_weight, dtype=torch.float32),
+                atol=1e-5,
+            )
+            if not is_unit_norm:
+                raise ValueError(
+                    "Stage-0 global R1 with non-unit final_norm weight cannot fold into tied lm_head "
+                    "without mutating embed_tokens; untie lm_head or omit stage0_transform."
+                )
         tied_w = out_weights.get(unit.tied_to)
         dim = int(tied_w.shape[-1]) if tied_w is not None else _infer_feature_dim(out_weights, calib_inputs, cfg)
         bs = _resolve_block_size(cfg.block_size, dim)
         if calib_inputs is not None:
             _validate_block_size(bs, int(calib_inputs.shape[-1]))
         seed = _resolve_seed(cfg)
-        if cfg.mode == "online_only":
-            return RotationResult(
-                weights=out_weights,
-                online_transforms=[
-                    {
-                        "target": unit.name,
-                        "location": "input",
-                        "type": "hadamard",
-                        "block_size": bs,
-                        "sign_seed": seed,
-                        "scope": "stage0_global",
-                        "role": "R1",
-                        "inherited_from": unit.tied_to,
-                    }
-                ],
-                fused_records=[],
-            )
         return RotationResult(
             weights=out_weights,
             online_transforms=[],
@@ -348,21 +390,6 @@ def _apply_stage0_global_rotation(
 
     fused: list[dict[str, Any]] = []
     online: list[dict[str, Any]] = []
-
-    if cfg.mode == "online_only":
-        location = "output" if unit.kind == "embed" else "input"
-        online.append(
-            {
-                "target": unit.name,
-                "location": location,
-                "type": "hadamard",
-                "block_size": bs,
-                "sign_seed": seed,
-                "scope": "stage0_global",
-                "role": "R1",
-            }
-        )
-        return RotationResult(weights=out_weights, online_transforms=online, fused_records=fused)
 
     if unit.kind == "embed":
         for key, w in list(out_weights.items()):
@@ -490,6 +517,21 @@ def _apply_stage0_global_rotation(
                     "norm_folded": norm_w is not None,
                 }
             )
+        elif fold_final_norm:
+            if norm_key is not None:
+                out_weights[norm_key] = torch.ones_like(out_weights[norm_key])
+            fused.append(
+                {
+                    "target": unit.name,
+                    "location": "residual",
+                    "type": "hadamard",
+                    "block_size": bs,
+                    "sign_seed": seed,
+                    "scope": "stage0_global",
+                    "role": "R1",
+                    "norm_folded": True,
+                }
+            )
         else:
             is_unit_norm = norm_w is None or torch.allclose(
                 norm_w.to(torch.float32), torch.ones_like(norm_w, dtype=torch.float32), atol=1e-5
@@ -512,7 +554,7 @@ def _apply_stage0_global_rotation(
             (k for k in out_weights if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight"))),
             None,
         )
-        norm_w = out_weights.get(norm_key) if norm_key is not None else None
+        norm_w = out_weights.get(norm_key) if norm_key is not None else final_norm_weight
         folded_any = False
         for key, w in list(out_weights.items()):
             if key.endswith(".weight") and w.ndim == 2:
@@ -772,6 +814,9 @@ def apply_unit_rotation(
     calib_inputs: torch.Tensor | None,
     cfg: TransformConfig,
     head_dim: int | None = None,
+    *,
+    final_norm_weight: torch.Tensor | None = None,
+    fold_final_norm: bool = False,
 ) -> RotationResult:
     """Apply Stage-0 global R1 or unit-local R2/R3/R4/lm_head rotation with tied-weight safety."""
     if cfg.block_size is not None:
@@ -780,7 +825,14 @@ def apply_unit_rotation(
     out_weights = dict(weights)
 
     if cfg.scope == "stage0_global":
-        return _apply_stage0_global_rotation(unit, out_weights, calib_inputs, cfg)
+        return _apply_stage0_global_rotation(
+            unit,
+            out_weights,
+            calib_inputs,
+            cfg,
+            final_norm_weight=final_norm_weight,
+            fold_final_norm=fold_final_norm,
+        )
 
     if unit.tied_to is not None:
         return _apply_tied_unit_rotation(unit, out_weights, calib_inputs, cfg)

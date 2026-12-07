@@ -322,3 +322,79 @@ def test_storage_transport_shared_posix_and_fp8_scatter_gather(
         join=True,
     )
     assert (out_dir / "model.layers.0.safetensors").exists()
+
+
+def test_compressed_tensors_weight_packed_fp4_loader_decodes_with_weight_shape(tmp_path: Path) -> None:
+    import json
+    from safetensors.torch import save_file
+
+    # Create a compressed-tensors .weight_packed FP4 checkpoint with non-multiple-of-8 trailing cols (in_features=60)
+    model_dir = tmp_path / "ct_fp4_src"
+    model_dir.mkdir()
+    e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+    )
+    gen = torch.Generator().manual_seed(303)
+    in_f, out_f, gs = 60, 32, 30
+    codes = torch.randint(0, 16, (out_f, in_f), generator=gen, dtype=torch.int32)
+    packed_cols = 8  # ceil(60 / 8) = 8 -> 64 nibbles, trailing 4 padded
+    packed_i32 = torch.zeros((out_f, packed_cols), dtype=torch.int32)
+    for nibble in range(8):
+        sl = codes[:, nibble::8]
+        packed_i32[:, : sl.shape[1]] |= (sl & 0x0F) << (4 * nibble)
+    w_shape = torch.tensor([out_f, in_f], dtype=torch.int64)
+    w_scale = torch.full((out_f, in_f // gs), 0.25, dtype=torch.bfloat16)
+    expected = (e2m1_lut[codes] * w_scale.float().repeat_interleave(gs, dim=1)).to(torch.bfloat16)
+
+    tensors = {
+        "model.embed_tokens.weight": torch.randn((16, in_f), generator=gen, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.q_proj.weight_packed": packed_i32,
+        "model.layers.0.self_attn.q_proj.weight_shape": w_shape,
+        "model.layers.0.self_attn.q_proj.weight_scale": w_scale,
+        "model.norm.weight": torch.ones(in_f, dtype=torch.bfloat16),
+        "lm_head.weight": torch.randn((16, in_f), generator=gen, dtype=torch.bfloat16),
+    }
+    save_file(tensors, model_dir / "model.safetensors")
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "num_hidden_layers": 1,
+                "hidden_size": in_f,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "vocab_size": 16,
+                "tie_word_embeddings": False,
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "config_groups": {
+                        "g0": {
+                            "format": "pack-quantized",
+                            "targets": ["Linear"],
+                            "weights": {"num_bits": 4, "type": "float", "float_dtype": "fp4_e2m1", "group_size": gs},
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    topo = parse_topology(model_dir)
+    q_ref = topo.units[1].tensor_refs["model.layers.0.self_attn.q_proj.weight_packed"]
+    assert q_ref.shape_key == "model.layers.0.self_attn.q_proj.weight_shape"
+    assert q_ref.scale_key == "model.layers.0.self_attn.q_proj.weight_scale"
+    assert q_ref.source_format in ("fp4", "nvfp4", "mxfp4")
+
+    loader = LazyShardLoader(model_dir, topo, DecoderRegistry())
+    raw = loader.load_unit_tensors(topo.units[1], decode=False)
+    assert "model.layers.0.self_attn.q_proj.weight_shape" in raw
+    assert "model.layers.0.self_attn.q_proj.weight_packed" in raw
+
+    decoded = loader.load_unit_tensors(topo.units[1], decode=True)
+    assert "model.layers.0.self_attn.q_proj.weight" in decoded
+    assert "model.layers.0.self_attn.q_proj.weight_packed" not in decoded
+    w_dec = decoded["model.layers.0.self_attn.q_proj.weight"]
+    assert w_dec.shape == (out_f, in_f)
+    assert torch.allclose(w_dec.float(), expected.float(), atol=1e-3, rtol=1e-3)

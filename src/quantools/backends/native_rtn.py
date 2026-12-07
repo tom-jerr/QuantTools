@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from quantools.schema.recipe import KVCacheConfig, QuantScheme, ResolvedModuleConfig, TransformConfig
 from quantools.schema.types import ActivationBatch, DistContext, LayerUnit, QuantizedUnitResult
 from quantools.transforms.kv_cache import KVCacheCalibrator
-from quantools.transforms.rotation import apply_unit_rotation
+from quantools.transforms.rotation import apply_online_transforms, apply_unit_rotation
 
 _EXPERT_RE = re.compile(r"\.experts\.(\d+)\.")
 
@@ -430,33 +430,453 @@ def slice_expert_activations(
     return selected, selected.shape[0] == 0
 
 
+def _apply_rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float = 1e-6) -> torch.Tensor:
+    x_f = x.to(torch.float32)
+    rms = x_f.pow(2).mean(dim=-1, keepdim=True).add(eps).rsqrt()
+    normed = x_f * rms
+    if weight is not None:
+        normed = normed * weight.to(device=x_f.device, dtype=torch.float32)
+    return normed
+
+
+def _find_key_ending(weights: Mapping[str, torch.Tensor], suffixes: tuple[str, ...]) -> str | None:
+    for suffix in suffixes:
+        for key in weights:
+            if key.endswith(suffix):
+                return key
+    return None
+
+
+def _linear_f32(x: torch.Tensor, w_key: str, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
+    w = weights[w_key].to(device=x.device, dtype=torch.float32)
+    y = x @ w.T
+    b_key = f"{w_key[:-len('.weight')]}.bias"
+    if b_key in weights:
+        y = y + weights[b_key].to(device=x.device, dtype=torch.float32)
+    return y
+
+
+def _infer_mla_kv_rank(
+    weights: Mapping[str, torch.Tensor],
+    kv_a_key: str,
+    kv_b_key: str | None,
+    kv_a_ln_k: str | None,
+    kv_lora_rank: int | None,
+    qk_rope_head_dim: int | None,
+) -> int:
+    if kv_lora_rank is not None and kv_lora_rank > 0:
+        return int(kv_lora_rank)
+    if kv_b_key is not None and weights[kv_b_key].ndim == 2:
+        return int(weights[kv_b_key].shape[1])
+    if kv_a_ln_k is not None:
+        return int(weights[kv_a_ln_k].shape[0])
+    total = int(weights[kv_a_key].shape[0])
+    if qk_rope_head_dim is not None and 0 < qk_rope_head_dim < total:
+        return total - int(qk_rope_head_dim)
+    return total
+
+
+def _compute_mla_sdpa(
+    q_out: torch.Tensor,
+    kv_b_out: torch.Tensor,
+    k_pe: torch.Tensor | None,
+    *,
+    o_in_dim: int,
+    num_attention_heads: int | None,
+    num_kv_heads: int | None,
+    head_dim: int | None,
+    qk_nope_head_dim: int | None,
+    qk_rope_head_dim: int | None,
+    v_head_dim: int | None,
+) -> torch.Tensor | None:
+    b, s, q_tot = q_out.shape
+    rope_d = int(k_pe.shape[-1]) if k_pe is not None else int(qk_rope_head_dim or 0)
+    if qk_nope_head_dim is not None and qk_rope_head_dim is not None:
+        qk_hd = int(qk_nope_head_dim) + int(qk_rope_head_dim)
+        n_heads = max(1, q_tot // qk_hd)
+    elif v_head_dim is not None and v_head_dim > 0 and o_in_dim % v_head_dim == 0:
+        n_heads = max(1, o_in_dim // int(v_head_dim))
+        qk_hd = q_tot // n_heads
+    elif num_attention_heads is not None and num_attention_heads > 0 and q_tot % num_attention_heads == 0:
+        n_heads = int(num_attention_heads)
+        qk_hd = q_tot // n_heads
+    elif head_dim is not None and head_dim > 0 and o_in_dim % head_dim == 0:
+        n_heads = max(1, o_in_dim // int(head_dim))
+        qk_hd = q_tot // n_heads
+    else:
+        n_heads = max(1, int(num_kv_heads or 1))
+        qk_hd = q_tot // n_heads
+
+    if n_heads <= 0 or n_heads * qk_hd != q_tot or int(kv_b_out.shape[-1]) % n_heads != 0:
+        return None
+    nope_d = qk_hd - rope_d
+    kvb_per_head = int(kv_b_out.shape[-1]) // n_heads
+    v_d = kvb_per_head - nope_d
+    if nope_d < 0 or v_d <= 0 or n_heads * v_d != o_in_dim:
+        return None
+
+    kvb_4d = kv_b_out.reshape(b, s, n_heads, nope_d + v_d)
+    k_nope = kvb_4d[..., :nope_d]
+    v_h = kvb_4d[..., nope_d:]
+    if k_pe is not None and rope_d > 0:
+        k_h = torch.cat((k_nope, k_pe.reshape(b, s, 1, rope_d).expand(b, s, n_heads, rope_d)), dim=-1)
+    else:
+        k_h = k_nope
+    sdpa = F.scaled_dot_product_attention(
+        q_out.reshape(b, s, n_heads, qk_hd).transpose(1, 2),
+        k_h.transpose(1, 2),
+        v_h.transpose(1, 2),
+        is_causal=(s > 1),
+    )
+    return sdpa.transpose(1, 2).reshape(b, s, o_in_dim)
+
+
+def compute_decoder_stage_activations(
+    hidden_states: torch.Tensor,
+    weights: Mapping[str, torch.Tensor],
+    *,
+    online_transforms: list[dict[str, Any]] | None = None,
+    num_kv_heads: int | None = None,
+    head_dim: int | None = None,
+    is_mla: bool = False,
+    num_attention_heads: int | None = None,
+    kv_lora_rank: int | None = None,
+    qk_nope_head_dim: int | None = None,
+    qk_rope_head_dim: int | None = None,
+    v_head_dim: int | None = None,
+) -> dict[str, torch.Tensor | None]:
+    """Compute per-stage decoder activations (input_layernorm -> MLA/GQA attention -> post_attention_layernorm)."""
+    if hidden_states.ndim == 1:
+        x_3d = hidden_states.unsqueeze(0).unsqueeze(0).to(torch.float32)
+    elif hidden_states.ndim == 2:
+        x_3d = hidden_states.unsqueeze(0).to(torch.float32)
+    else:
+        x_3d = hidden_states.reshape(-1, hidden_states.shape[-2], hidden_states.shape[-1]).to(torch.float32)
+
+    b, s, h_dim = x_3d.shape
+    in_norm_k = _find_key_ending(weights, ("input_layernorm.weight", ".ln_1.weight"))
+    h_attn_in = _apply_rmsnorm(x_3d, weights[in_norm_k]) if in_norm_k is not None else x_3d
+
+    kv_a_key = _find_key_ending(weights, ("self_attn.kv_a_proj_with_mqa.weight", "kv_a_proj_with_mqa.weight"))
+    q_a_key = _find_key_ending(weights, ("self_attn.q_a_proj.weight", "q_a_proj.weight"))
+    q_a_ln_k = _find_key_ending(weights, ("self_attn.q_a_layernorm.weight", "q_a_layernorm.weight"))
+    q_b_key = _find_key_ending(weights, ("self_attn.q_b_proj.weight", "q_b_proj.weight"))
+    q_key = _find_key_ending(weights, ("self_attn.q_proj.weight", "q_proj.weight"))
+    k_key = _find_key_ending(weights, ("self_attn.k_proj.weight", "k_proj.weight"))
+    v_key = _find_key_ending(weights, ("self_attn.v_proj.weight", "v_proj.weight"))
+    kv_a_ln_k = _find_key_ending(weights, ("self_attn.kv_a_layernorm.weight", "kv_a_layernorm.weight"))
+    kv_b_key = _find_key_ending(weights, ("self_attn.kv_b_proj.weight", "kv_b_proj.weight"))
+    o_key = _find_key_ending(weights, ("self_attn.o_proj.weight", "o_proj.weight"))
+
+    q_b_in: torch.Tensor | None = None
+    kv_b_in: torch.Tensor | None = None
+    k_pe: torch.Tensor | None = None
+    o_proj_in: torch.Tensor | None = None
+
+    if kv_a_key is not None or is_mla:
+        q_out: torch.Tensor | None = None
+        if q_a_key is not None and int(weights[q_a_key].shape[1]) == h_attn_in.shape[-1]:
+            q_a_out = _linear_f32(h_attn_in, q_a_key, weights)
+            q_b_in = _apply_rmsnorm(q_a_out, weights[q_a_ln_k]) if q_a_ln_k is not None else q_a_out
+            if q_b_key is not None and int(weights[q_b_key].shape[1]) == q_b_in.shape[-1]:
+                q_out = _linear_f32(q_b_in, q_b_key, weights)
+        elif q_key is not None and int(weights[q_key].shape[1]) == h_attn_in.shape[-1]:
+            q_out = _linear_f32(h_attn_in, q_key, weights)
+
+        if kv_a_key is not None and int(weights[kv_a_key].shape[1]) == h_attn_in.shape[-1]:
+            kv_a_out = _linear_f32(h_attn_in, kv_a_key, weights)
+            eff_rank = _infer_mla_kv_rank(weights, kv_a_key, kv_b_key, kv_a_ln_k, kv_lora_rank, qk_rope_head_dim)
+            if 0 < eff_rank < int(kv_a_out.shape[-1]):
+                c_kv_raw, k_pe = kv_a_out[..., :eff_rank], kv_a_out[..., eff_rank:]
+            else:
+                c_kv_raw, k_pe = kv_a_out, None
+            kv_b_in = _apply_rmsnorm(c_kv_raw, weights[kv_a_ln_k]) if kv_a_ln_k is not None else c_kv_raw
+
+        if o_key is not None:
+            o_in_dim = int(weights[o_key].shape[1])
+            if (
+                q_out is not None
+                and kv_b_key is not None
+                and kv_b_in is not None
+                and int(weights[kv_b_key].shape[1]) == kv_b_in.shape[-1]
+            ):
+                kv_b_out = _linear_f32(kv_b_in, kv_b_key, weights)
+                o_proj_in = _compute_mla_sdpa(
+                    q_out,
+                    kv_b_out,
+                    k_pe,
+                    o_in_dim=o_in_dim,
+                    num_attention_heads=num_attention_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    qk_nope_head_dim=qk_nope_head_dim,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    v_head_dim=v_head_dim,
+                )
+            elif q_out is not None and int(q_out.shape[-1]) == o_in_dim:
+                o_proj_in = q_out
+    elif (
+        q_key is not None
+        and k_key is not None
+        and v_key is not None
+        and int(weights[q_key].shape[1]) == h_attn_in.shape[-1]
+        and int(weights[k_key].shape[1]) == h_attn_in.shape[-1]
+        and int(weights[v_key].shape[1]) == h_attn_in.shape[-1]
+    ):
+        q_out = _linear_f32(h_attn_in, q_key, weights)
+        k_out = _linear_f32(h_attn_in, k_key, weights)
+        v_out = _linear_f32(h_attn_in, v_key, weights)
+        if online_transforms:
+            v_out = apply_online_transforms(v_out, {v_key[: -len(".weight")]}, "output", weights, online_transforms)
+
+        q_dim, k_dim, v_dim = int(q_out.shape[-1]), int(k_out.shape[-1]), int(v_out.shape[-1])
+        o_in_dim = int(weights[o_key].shape[1]) if o_key is not None else q_dim
+        if head_dim is not None and head_dim > 0 and q_dim % head_dim == 0 and k_dim % head_dim == 0 and v_dim % head_dim == 0:
+            eff_hd = int(head_dim)
+        elif num_kv_heads is not None and num_kv_heads > 0 and k_dim % num_kv_heads == 0:
+            eff_hd = k_dim // int(num_kv_heads)
+        elif num_attention_heads is not None and num_attention_heads > 0 and q_dim % num_attention_heads == 0:
+            eff_hd = q_dim // int(num_attention_heads)
+        else:
+            eff_hd = max(1, math.gcd(q_dim, math.gcd(k_dim, v_dim)))
+
+        num_q_heads = max(1, q_dim // eff_hd)
+        eff_kv_heads = max(1, k_dim // eff_hd)
+        v_hd = max(1, v_dim // eff_kv_heads)
+        if (
+            num_q_heads * eff_hd == q_dim
+            and eff_kv_heads * eff_hd == k_dim
+            and eff_kv_heads * v_hd == v_dim
+            and num_q_heads % eff_kv_heads == 0
+        ):
+            q_h = q_out.reshape(b, s, num_q_heads, eff_hd).transpose(1, 2)
+            k_h = k_out.reshape(b, s, eff_kv_heads, eff_hd).transpose(1, 2)
+            v_h = v_out.reshape(b, s, eff_kv_heads, v_hd).transpose(1, 2)
+            if eff_kv_heads != num_q_heads:
+                rep = num_q_heads // eff_kv_heads
+                k_h = k_h.repeat_interleave(rep, dim=1)
+                v_h = v_h.repeat_interleave(rep, dim=1)
+            sdpa = F.scaled_dot_product_attention(q_h, k_h, v_h, is_causal=(s > 1))
+            o_proj_in = sdpa.transpose(1, 2).reshape(b, s, num_q_heads * v_hd)
+            if o_key is not None and int(o_proj_in.shape[-1]) != o_in_dim:
+                o_proj_in = v_out if v_dim == o_in_dim else None
+
+    if o_key is not None and o_proj_in is not None and int(o_proj_in.shape[-1]) == int(weights[o_key].shape[1]):
+        o_in_eff = (
+            apply_online_transforms(o_proj_in, {o_key[: -len(".weight")]}, "input", weights, online_transforms)
+            if online_transforms
+            else o_proj_in
+        )
+        attn_out = _linear_f32(o_in_eff, o_key, weights)
+        post_attn_x = x_3d + attn_out if int(attn_out.shape[-1]) == h_dim else x_3d
+    else:
+        post_attn_x = x_3d
+
+    post_norm_k = _find_key_ending(weights, ("post_attention_layernorm.weight", ".ln_2.weight"))
+    h_mlp_in = _apply_rmsnorm(post_attn_x, weights[post_norm_k]) if post_norm_k is not None else post_attn_x
+
+    return {
+        "h_attn_in": h_attn_in,
+        "q_b_in": q_b_in,
+        "kv_b_in": kv_b_in,
+        "k_pe": k_pe,
+        "o_proj_in": o_proj_in,
+        "post_attn_x": post_attn_x,
+        "h_mlp_in": h_mlp_in,
+    }
+
+
+def compute_moe_router_indices(
+    weights: Mapping[str, torch.Tensor],
+    hidden_states: torch.Tensor,
+    expert_ids: list[int],
+    *,
+    top_k: int = 2,
+    num_kv_heads: int | None = None,
+    head_dim: int | None = None,
+    is_mla: bool = False,
+    num_attention_heads: int | None = None,
+    kv_lora_rank: int | None = None,
+    qk_nope_head_dim: int | None = None,
+    qk_rope_head_dim: int | None = None,
+    v_head_dim: int | None = None,
+) -> dict[int, torch.Tensor] | None:
+    """Compute top-k MoE router token index lists per expert using post-attention RMSNorm hidden states."""
+    router_key = _find_key_ending(weights, (".mlp.gate.weight", "mlp.gate.weight"))
+    if router_key is None or hidden_states.numel() == 0 or not hidden_states.is_floating_point():
+        return None
+    stages = compute_decoder_stage_activations(
+        hidden_states,
+        weights,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        is_mla=is_mla,
+        num_attention_heads=num_attention_heads,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+    )
+    h_mlp_in = stages["h_mlp_in"]
+    assert h_mlp_in is not None
+    flat_mlp = h_mlp_in.reshape(-1, h_mlp_in.shape[-1])
+    if flat_mlp.shape[-1] != int(weights[router_key].shape[1]):
+        return None
+    logits = _linear_f32(flat_mlp, router_key, weights)
+    probs = F.softmax(logits, dim=-1)
+    k = max(1, min(int(top_k), int(probs.shape[-1])))
+    _, topk_idx = torch.topk(probs, k=k, dim=-1)
+    return {
+        eid: (topk_idx == eid).any(dim=-1).nonzero(as_tuple=False).reshape(-1)
+        for eid in expert_ids
+    }
+
+
 def compute_module_calibration_input(
     key: str,
     base_x: torch.Tensor | None,
-    weights: dict[str, torch.Tensor],
+    weights: Mapping[str, torch.Tensor],
+    *,
+    online_transforms: list[dict[str, Any]] | None = None,
+    unit_name: str | None = None,
+    num_kv_heads: int | None = None,
+    head_dim: int | None = None,
+    is_mla: bool = False,
+    num_attention_heads: int | None = None,
+    kv_lora_rank: int | None = None,
+    qk_nope_head_dim: int | None = None,
+    qk_rope_head_dim: int | None = None,
+    v_head_dim: int | None = None,
+    full_x: torch.Tensor | None = None,
+    token_indices: torch.Tensor | None = None,
+    precomputed_ctx: dict[str, Any] | None = None,
 ) -> torch.Tensor | None:
-    """Compute effective input activation for a submodule (handles MLP down_proj intermediate dims)."""
+    """Compute effective input activation for any decoder/lm_head submodule with online rotations applied."""
     if base_x is None or base_x.numel() == 0:
         return base_x
     w = weights.get(key)
     if w is None or w.ndim != 2:
         return base_x
-    in_dim = int(w.shape[1])
-    if base_x.shape[-1] == in_dim:
-        return base_x
 
-    if key.endswith("down_proj.weight"):
-        prefix = key[: -len("down_proj.weight")]
-        gate_w = weights.get(f"{prefix}gate_proj.weight")
-        up_w = weights.get(f"{prefix}up_proj.weight")
-        x_f32 = base_x.reshape(-1, base_x.shape[-1]).to(torch.float32)
-        if gate_w is not None and up_w is not None and gate_w.shape[1] == x_f32.shape[-1]:
-            g = x_f32 @ gate_w.to(device=x_f32.device, dtype=torch.float32).T
-            u = x_f32 @ up_w.to(device=x_f32.device, dtype=torch.float32).T
-            return (F.silu(g) * u).to(dtype=base_x.dtype)
-        if gate_w is not None and gate_w.shape[1] == x_f32.shape[-1]:
-            return F.silu(x_f32 @ gate_w.to(device=x_f32.device, dtype=torch.float32).T).to(dtype=base_x.dtype)
-    return base_x
+    orig_dtype = base_x.dtype
+    stem = key[: -len(".weight")] if key.endswith(".weight") else key
+    is_lm = unit_name == "lm_head" or stem == "lm_head"
+    target_aliases = {stem, unit_name, "lm_head"} if is_lm and unit_name is not None else ({stem, "lm_head"} if is_lm else {stem})
+
+    is_attn_in = key.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight", "q_a_proj.weight", "kv_a_proj_with_mqa.weight"))
+    is_q_b = key.endswith("q_b_proj.weight")
+    is_kv_b = key.endswith("kv_b_proj.weight")
+    is_o = key.endswith("o_proj.weight")
+    is_gate_router = key.endswith(".mlp.gate.weight") or key == "mlp.gate.weight"
+    is_mlp_in = key.endswith(("gate_proj.weight", "up_proj.weight"))
+    is_down = key.endswith("down_proj.weight")
+
+    act_x: torch.Tensor = base_x
+    if is_attn_in or is_q_b or is_kv_b or is_o or is_gate_router or is_mlp_in or is_down:
+        src_x = full_x if full_x is not None else base_x
+        if precomputed_ctx is not None and "stages" in precomputed_ctx:
+            stages = precomputed_ctx["stages"]
+        else:
+            stages = compute_decoder_stage_activations(
+                src_x,
+                weights,
+                online_transforms=online_transforms,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                is_mla=is_mla,
+                num_attention_heads=num_attention_heads,
+                kv_lora_rank=kv_lora_rank,
+                qk_nope_head_dim=qk_nope_head_dim,
+                qk_rope_head_dim=qk_rope_head_dim,
+                v_head_dim=v_head_dim,
+            )
+            if precomputed_ctx is not None:
+                precomputed_ctx["stages"] = stages
+
+        if is_attn_in:
+            act_x = stages["h_attn_in"] if stages["h_attn_in"] is not None else base_x
+        elif is_q_b:
+            act_x = stages["q_b_in"] if stages["q_b_in"] is not None else base_x
+        elif is_kv_b:
+            act_x = stages["kv_b_in"] if stages["kv_b_in"] is not None else base_x
+        elif is_o:
+            act_x = stages["o_proj_in"] if stages["o_proj_in"] is not None else base_x
+        elif is_gate_router:
+            act_x = stages["h_mlp_in"] if stages["h_mlp_in"] is not None else base_x
+        elif is_mlp_in:
+            mlp_in = stages["h_mlp_in"] if stages["h_mlp_in"] is not None else base_x
+            if token_indices is not None:
+                flat_mlp = mlp_in.reshape(-1, mlp_in.shape[-1])
+                act_x = flat_mlp[token_indices.reshape(-1).long()]
+            else:
+                act_x = mlp_in
+        elif is_down:
+            prefix = key[: -len("down_proj.weight")]
+            gate_w = weights.get(f"{prefix}gate_proj.weight")
+            up_w = weights.get(f"{prefix}up_proj.weight")
+            if gate_w is not None or up_w is not None:
+                mlp_in = stages["h_mlp_in"] if stages["h_mlp_in"] is not None else base_x
+                flat_mlp = mlp_in.reshape(-1, mlp_in.shape[-1]).to(torch.float32)
+                if token_indices is not None:
+                    flat_mlp = flat_mlp[token_indices.reshape(-1).long()]
+                if gate_w is not None and up_w is not None and int(gate_w.shape[1]) == flat_mlp.shape[-1]:
+                    g = _linear_f32(flat_mlp, f"{prefix}gate_proj.weight", weights)
+                    u = _linear_f32(flat_mlp, f"{prefix}up_proj.weight", weights)
+                    act_x = F.silu(g) * u
+                elif gate_w is not None and int(gate_w.shape[1]) == flat_mlp.shape[-1]:
+                    act_x = F.silu(_linear_f32(flat_mlp, f"{prefix}gate_proj.weight", weights))
+                elif up_w is not None and int(up_w.shape[1]) == flat_mlp.shape[-1]:
+                    act_x = F.silu(_linear_f32(flat_mlp, f"{prefix}up_proj.weight", weights))
+
+    if token_indices is None and base_x.ndim == 2 and act_x.ndim >= 3:
+        act_x = act_x.reshape(-1, act_x.shape[-1])
+    if orig_dtype.is_floating_point and act_x.dtype != orig_dtype:
+        act_x = act_x.to(dtype=orig_dtype)
+
+    if online_transforms:
+        act_x = apply_online_transforms(act_x, target_aliases, "input", weights, online_transforms)
+    return act_x
+
+
+def resolve_backend_calibration_input(
+    key: str,
+    calib_inputs: ActivationBatch | None,
+    unit_weights: Mapping[str, torch.Tensor],
+    online_transforms: list[dict[str, Any]],
+    unit_name: str,
+    expert_id: int | None,
+    is_dead: bool,
+    kwargs: Mapping[str, Any],
+    precomputed_ctx: dict[str, Any],
+) -> torch.Tensor | None:
+    """Resolve and rotate calibration input for one backend linear module, or None if dead expert."""
+    if is_dead:
+        return None
+    base_x, _ = slice_expert_activations(calib_inputs, expert_id)
+    tok_idx = (
+        calib_inputs.router_indices.get(expert_id)
+        if (expert_id is not None and calib_inputs is not None and calib_inputs.router_indices is not None)
+        else None
+    )
+    full_x = calib_inputs.hidden_states if calib_inputs is not None else None
+    return compute_module_calibration_input(
+        key,
+        base_x,
+        unit_weights,
+        online_transforms=online_transforms,
+        unit_name=unit_name,
+        num_kv_heads=kwargs.get("num_kv_heads"),
+        head_dim=kwargs.get("head_dim"),
+        is_mla=bool(kwargs.get("is_mla", False)),
+        num_attention_heads=kwargs.get("num_attention_heads"),
+        kv_lora_rank=kwargs.get("kv_lora_rank"),
+        qk_nope_head_dim=kwargs.get("qk_nope_head_dim"),
+        qk_rope_head_dim=kwargs.get("qk_rope_head_dim"),
+        v_head_dim=kwargs.get("v_head_dim"),
+        full_x=full_x,
+        token_indices=tok_idx,
+        precomputed_ctx=precomputed_ctx,
+    )
 
 
 def maybe_apply_unit_rotation(
@@ -482,6 +902,8 @@ def maybe_calibrate_kv_cache(
     num_kv_heads: int | None = None,
     head_dim: int | None = None,
     is_mla: bool = False,
+    kv_lora_rank: int | None = None,
+    qk_rope_head_dim: int | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict | None, list[str]]:
     """Calibrate KV cache scales on decoder attention projections when KVCacheConfig is set."""
     if kv_cfg is None or unit.kind != "decoder":
@@ -494,12 +916,17 @@ def maybe_calibrate_kv_cache(
     if k_key is None and mla_key is None:
         return {}, None, []
 
+    in_norm_k = _find_key_ending(weights, ("input_layernorm.weight", ".ln_1.weight"))
+
     if is_mla or mla_key is not None:
         ref_key = mla_key or k_key
         assert ref_key is not None
         attn_prefix = ref_key.rsplit(".", 2)[0]
-        eff_heads = num_kv_heads or 1
-        eff_head_dim = head_dim or int(weights[ref_key].shape[0])
+        kv_b_key = _find_key_ending(weights, ("self_attn.kv_b_proj.weight", "kv_b_proj.weight"))
+        kv_a_ln_k = _find_key_ending(weights, ("self_attn.kv_a_layernorm.weight", "kv_a_layernorm.weight"))
+        eff_kv_rank = _infer_mla_kv_rank(weights, ref_key, kv_b_key, kv_a_ln_k, kv_lora_rank, qk_rope_head_dim)
+        eff_heads = 1
+        eff_head_dim = eff_kv_rank
         calibrator = KVCacheCalibrator(kv_cfg, eff_heads, eff_head_dim, is_mla=True)
         if not calibrator.is_dynamic:
             if calib_inputs is None or calib_inputs.hidden_states.numel() == 0:
@@ -507,9 +934,23 @@ def maybe_calibrate_kv_cache(
                     f"Skipping static KV cache calibration for {unit.name!r}: empty calibration activations."
                 ]
             x_f32 = calib_inputs.hidden_states.to(torch.float32)
-            w_mla = weights[ref_key].to(device=x_f32.device, dtype=torch.float32)
-            kv_latent = x_f32 @ w_mla.T
-            calibrator.observe(kv_latent)
+            h_in = _apply_rmsnorm(x_f32, weights[in_norm_k]) if in_norm_k is not None else x_f32
+            kv_a_out = _linear_f32(h_in, ref_key, weights)
+            if 0 < eff_kv_rank < int(kv_a_out.shape[-1]):
+                c_kv, k_pe = kv_a_out[..., :eff_kv_rank], kv_a_out[..., eff_kv_rank:]
+            else:
+                c_kv, k_pe = kv_a_out, None
+            if kv_a_ln_k is not None:
+                c_kv = _apply_rmsnorm(c_kv, weights[kv_a_ln_k])
+            if (
+                k_pe is not None
+                and kv_cfg.strategy == "group"
+                and kv_cfg.group_size
+                and int(k_pe.shape[-1]) % int(kv_cfg.group_size) != 0
+            ):
+                calibrator.observe(c_kv)
+            else:
+                calibrator.observe(c_kv, k_pe=k_pe)
         kv_res = calibrator.finalize(attn_prefix)
         return {**kv_res.scales, **kv_res.zero_points}, kv_res.scheme_meta, []
 
@@ -533,12 +974,9 @@ def maybe_calibrate_kv_cache(
                 f"Skipping static KV cache calibration for {unit.name!r}: empty calibration activations."
             ]
         x_f32 = calib_inputs.hidden_states.to(torch.float32)
-        k_act = x_f32 @ weights[k_key].to(device=x_f32.device, dtype=torch.float32).T
-        v_act = (
-            x_f32 @ weights[v_key].to(device=x_f32.device, dtype=torch.float32).T
-            if v_key is not None
-            else None
-        )
+        h_in = _apply_rmsnorm(x_f32, weights[in_norm_k]) if in_norm_k is not None else x_f32
+        k_act = _linear_f32(h_in, k_key, weights)
+        v_act = _linear_f32(h_in, v_key, weights) if v_key is not None else None
         calibrator.observe(k_act, v_act)
     kv_res = calibrator.finalize(attn_prefix)
     return {**kv_res.scales, **kv_res.zero_points}, kv_res.scheme_meta, []
@@ -644,6 +1082,9 @@ class NativeRTNBackend:
         work_weights, online_transforms, fused_records = maybe_apply_unit_rotation(
             unit, weights, calib_inputs, primary_cfg.transform, head_dim=head_dim
         )
+        unit_weights = kwargs.get("unit_weights") or work_weights
+        eff_online = online_transforms or list(kwargs.get("unit_online_transforms") or ())
+        precomputed_ctx: dict[str, Any] = {}
 
         out_tensors: dict[str, torch.Tensor] = {}
         module_configs: list[tuple[str, ResolvedModuleConfig]] = []
@@ -662,8 +1103,10 @@ class NativeRTNBackend:
             stem = key[: -len(".weight")]
             module_configs.append((stem, cfg))
             expert_id = extract_expert_id(key)
-            base_x, is_dead = slice_expert_activations(calib_inputs, expert_id)
-            act_x = None if is_dead else compute_module_calibration_input(key, base_x, work_weights)
+            _, is_dead = slice_expert_activations(calib_inputs, expert_id)
+            act_x = resolve_backend_calibration_input(
+                key, calib_inputs, unit_weights, eff_online, unit.name, expert_id, is_dead, kwargs, precomputed_ctx
+            )
             quantize_weight_rtn(
                 key=key,
                 weight=tensor,
@@ -685,6 +1128,8 @@ class NativeRTNBackend:
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             is_mla=is_mla,
+            kv_lora_rank=kwargs.get("kv_lora_rank"),
+            qk_rope_head_dim=kwargs.get("qk_rope_head_dim"),
         )
         out_tensors.update(kv_tensors)
         warnings.extend(kv_warnings)

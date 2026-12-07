@@ -12,6 +12,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from quantools.backends.native_rtn import (
+    _apply_rmsnorm,
+    _compute_mla_sdpa,
+    _infer_mla_kv_rank,
     fake_quantize_tensor,
     maybe_apply_unit_rotation,
     quantize_tensor_with_params,
@@ -22,11 +25,11 @@ from quantools.diagnostics.metrics import (
     compute_output_error,
     compute_weight_error,
 )
-from quantools.distributed.engine import LayerStreamingEngine
+from quantools.distributed.engine import LayerStreamingEngine, _recv_tensor_dict, _send_tensor_dict, partition_layers
 from quantools.io.loader import LazyShardLoader
 from quantools.schema.recipe import KVCacheConfig, QuantScheme, Recipe, ResolvedModuleConfig, resolve_unit_config
 from quantools.schema.types import ActivationBatch, LayerUnit, UnitMetrics
-from quantools.transforms.rotation import apply_block_hadamard, apply_unit_rotation
+from quantools.transforms.rotation import apply_block_hadamard, apply_online_transforms, apply_unit_rotation
 
 _CANONICAL_COMPONENTS: tuple[str, ...] = (
     "q_proj",
@@ -81,50 +84,12 @@ class DiagnosticReport:
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
-def _apply_rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float = 1e-6) -> torch.Tensor:
-    x_f = x.to(torch.float32)
-    rms = x_f.pow(2).mean(dim=-1, keepdim=True).add(eps).rsqrt()
-    normed = x_f * rms
-    if weight is not None:
-        normed = normed * weight.to(device=x_f.device, dtype=torch.float32)
-    return normed
-
-
 def _find_key_ending(weights: dict[str, torch.Tensor], suffixes: tuple[str, ...]) -> str | None:
     for suffix in suffixes:
         for key in weights:
             if key.endswith(suffix):
                 return key
     return None
-
-
-def _apply_online_transforms(
-    x: torch.Tensor,
-    targets: set[str],
-    location: str,
-    weights: dict[str, torch.Tensor],
-    online_transforms: list[dict[str, Any]],
-) -> torch.Tensor:
-    out = x
-    for tr in online_transforms:
-        if tr.get("target") not in targets or tr.get("location") != location:
-            continue
-        ttype = tr.get("type")
-        if ttype == "hadamard":
-            out = apply_block_hadamard(
-                out,
-                block_size=int(tr["block_size"]),
-                seed=tr.get("sign_seed"),
-                inverse=bool(tr.get("inverse", False)),
-            )
-        elif ttype == "orthogonal":
-            w_key = tr.get("weight_key")
-            if w_key and w_key in weights:
-                r_mat = weights[w_key].to(device=out.device, dtype=torch.float32)
-                if tr.get("inverse", False):
-                    r_mat = r_mat.T
-                out = out.to(torch.float32) @ r_mat
-    return out
 
 
 def _has_online_transform(
@@ -154,10 +119,10 @@ def _linear_op(
 
     if scheme is not None and not scheme.ignore:
         if online_transforms and target_aliases and weights_ctx is not None:
-            x_eff = _apply_online_transforms(x_eff, target_aliases, "input", weights_ctx, online_transforms)
+            x_eff = apply_online_transforms(x_eff, target_aliases, "input", weights_ctx, online_transforms)
             x_rot = x_eff
             if apply_unfused_weight_rot:
-                w_eff = _apply_online_transforms(w_eff, target_aliases, "input", weights_ctx, online_transforms)
+                w_eff = apply_online_transforms(w_eff, target_aliases, "input", weights_ctx, online_transforms)
                 w_rot = w_eff
         if scheme.a_bits is not None:
             x_eff = fake_quantize_tensor(x_eff, scheme, is_activation=True).to(torch.float32)
@@ -172,7 +137,7 @@ def _linear_op(
             y = y + bias.to(device=y.device, dtype=torch.float32)
 
     if scheme is not None and not scheme.ignore and online_transforms and target_aliases and weights_ctx is not None:
-        y = _apply_online_transforms(y, target_aliases, "output", weights_ctx, online_transforms)
+        y = apply_online_transforms(y, target_aliases, "output", weights_ctx, online_transforms)
     return y, w_eff, x_rot, w_rot
 
 
@@ -350,6 +315,21 @@ def _summarize_submodules(
     return summary
 
 
+def _fake_quant_mla_pair(
+    c_kv: torch.Tensor,
+    k_pe: torch.Tensor | None,
+    kv_cfg: KVCacheConfig,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    c_q = _fake_quant_kv_tensor(c_kv, kv_cfg, num_kv_heads=1, head_dim=int(c_kv.shape[-1]))
+    k_pe_q = k_pe
+    if k_pe is not None and (
+        kv_cfg.strategy != "group"
+        or (kv_cfg.group_size and int(k_pe.shape[-1]) % int(kv_cfg.group_size) == 0)
+    ):
+        k_pe_q = _fake_quant_kv_tensor(k_pe, kv_cfg, num_kv_heads=1, head_dim=int(k_pe.shape[-1]))
+    return c_q, k_pe_q
+
+
 def _run_unit_forward(
     unit: LayerUnit,
     weights: dict[str, torch.Tensor],
@@ -362,6 +342,14 @@ def _run_unit_forward(
     run_quantized: bool,
     dist_ctx: Any = None,
     tied_embed_weight: torch.Tensor | None = None,
+    num_attention_heads: int | None = None,
+    kv_lora_rank: int | None = None,
+    qk_nope_head_dim: int | None = None,
+    qk_rope_head_dim: int | None = None,
+    v_head_dim: int | None = None,
+    num_experts_per_tok: int = 2,
+    final_norm_weight: torch.Tensor | None = None,
+    fold_final_norm: bool = False,
 ) -> tuple[ActivationBatch, UnitMetrics | None]:
     x_in = batch.hidden_states
     device = x_in.device
@@ -374,15 +362,33 @@ def _run_unit_forward(
     s0_online: list[dict[str, Any]] = []
     if recipe.stage0_transform is not None:
         s0_calib = x_in if x_in.is_floating_point() else None
-        if unit.kind == "lm_head" and unit.tied_to is not None and recipe.stage0_transform.mode != "online_only":
+        if unit.kind == "lm_head" and unit.tied_to is not None:
             if unit.tied_to in work_weights:
                 emb_dummy = LayerUnit(index=0, name="model.embed_tokens", kind="embed")
                 emb_s0 = apply_unit_rotation(
                     emb_dummy, {unit.tied_to: work_weights[unit.tied_to]}, None, recipe.stage0_transform, head_dim=head_dim
                 )
                 work_weights[unit.tied_to] = emb_s0.weights[unit.tied_to]
+            s0_res = apply_unit_rotation(
+                unit,
+                work_weights,
+                s0_calib,
+                recipe.stage0_transform,
+                head_dim=head_dim,
+                final_norm_weight=final_norm_weight,
+                fold_final_norm=fold_final_norm,
+            )
+            s0_online = s0_res.online_transforms
         else:
-            s0_res = apply_unit_rotation(unit, work_weights, s0_calib, recipe.stage0_transform, head_dim=head_dim)
+            s0_res = apply_unit_rotation(
+                unit,
+                work_weights,
+                s0_calib,
+                recipe.stage0_transform,
+                head_dim=head_dim,
+                final_norm_weight=final_norm_weight,
+                fold_final_norm=fold_final_norm,
+            )
             work_weights = s0_res.weights
             s0_online = s0_res.online_transforms
 
@@ -422,8 +428,8 @@ def _run_unit_forward(
         w_fp = work_weights[key]
         b_key = f"{key[:-len('.weight')]}.bias"
         bias = work_weights.get(b_key)
-        y_fp, _, _, _ = _linear_op(x_fp_in, w_fp, bias)
         if not compute_q:
+            y_fp, _, _, _ = _linear_op(x_fp_in, w_fp, bias)
             return y_fp, y_fp, y_fp
 
         w_rot = q_weights.get(key, w_fp)
@@ -443,40 +449,43 @@ def _run_unit_forward(
             apply_unfused_weight_rot=unfused_tied_rot,
         )
 
+        if not collect_metrics:
+            return y_q, y_q, y_q
+
+        y_fp, _, _, _ = _linear_op(x_fp_in, w_fp, bias)
         # Compute FP reference in the same output basis if an output rotation (e.g. R2) was applied.
         if key in fused_output_targets:
             y_fp_ref, _, _, _ = _linear_op(x_fp_in, w_rot, b_rot)
         elif _has_online_transform(aliases, "output", online_transforms):
-            y_fp_ref = _apply_online_transforms(y_fp, aliases, "output", q_weights, online_transforms)
+            y_fp_ref = apply_online_transforms(y_fp, aliases, "output", q_weights, online_transforms)
         else:
             y_fp_ref = y_fp
 
-        if collect_metrics:
-            mu_a = compute_mu_ratio(x_mu_src)
-            mu_w = compute_mu_ratio(w_mu_src)
-            mu_acts.append(mu_a)
-            mu_ws.append(mu_w)
-            w_err = compute_weight_error(w_mu_src, w_q)
-            y_err = compute_output_error(y_fp_ref, y_q)
-            weight_errs.append(w_err["rel_l2"])
-            weight_sqnrs.append(w_err["sqnr_db"])
-            rel_out = math.sqrt(y_err["mse"]) / (float(y_fp_ref.pow(2).mean().sqrt().item()) + 1e-8)
-            sub_records.append(
-                (
-                    comp,
-                    {
-                        "mu_ratio_max_mean": max(mu_a["mu_ratio_max_mean"], mu_w["mu_ratio_max_mean"]),
-                        "mu_ratio_p999_mean": max(mu_a["mu_ratio_p999_mean"], mu_w["mu_ratio_p999_mean"]),
-                        "kurtosis": max(mu_a["kurtosis"], mu_w["kurtosis"]),
-                        "weight_rel_l2": w_err["rel_l2"],
-                        "weight_sqnr_db": w_err["sqnr_db"],
-                        "output_mse": y_err["mse"],
-                        "output_cosine": y_err["cosine"],
-                        "output_sqnr_db": y_err["sqnr_db"],
-                        "rel_output_err": rel_out,
-                    },
-                )
+        mu_a = compute_mu_ratio(x_mu_src)
+        mu_w = compute_mu_ratio(w_mu_src)
+        mu_acts.append(mu_a)
+        mu_ws.append(mu_w)
+        w_err = compute_weight_error(w_mu_src, w_q)
+        y_err = compute_output_error(y_fp_ref, y_q)
+        weight_errs.append(w_err["rel_l2"])
+        weight_sqnrs.append(w_err["sqnr_db"])
+        rel_out = math.sqrt(y_err["mse"]) / (float(y_fp_ref.pow(2).mean().sqrt().item()) + 1e-8)
+        sub_records.append(
+            (
+                comp,
+                {
+                    "mu_ratio_max_mean": max(mu_a["mu_ratio_max_mean"], mu_w["mu_ratio_max_mean"]),
+                    "mu_ratio_p999_mean": max(mu_a["mu_ratio_p999_mean"], mu_w["mu_ratio_p999_mean"]),
+                    "kurtosis": max(mu_a["kurtosis"], mu_w["kurtosis"]),
+                    "weight_rel_l2": w_err["rel_l2"],
+                    "weight_sqnr_db": w_err["sqnr_db"],
+                    "output_mse": y_err["mse"],
+                    "output_cosine": y_err["cosine"],
+                    "output_sqnr_db": y_err["sqnr_db"],
+                    "rel_output_err": rel_out,
+                },
             )
+        )
         return y_fp, y_q, y_fp_ref
 
     y_fp_out: torch.Tensor
@@ -530,11 +539,16 @@ def _run_unit_forward(
         post_norm_k = _find_key_ending(work_weights, ("post_attention_layernorm.weight", ".ln_2.weight"))
         h_attn_in = _apply_rmsnorm(x_f, work_weights.get(in_norm_k) if in_norm_k else None)
 
-        q_key = _find_key_ending(work_weights, ("self_attn.q_proj.weight", "self_attn.q_a_proj.weight"))
+        q_key = _find_key_ending(work_weights, ("self_attn.q_proj.weight",))
+        q_a_key = _find_key_ending(work_weights, ("self_attn.q_a_proj.weight",))
+        q_a_ln_key = _find_key_ending(work_weights, ("self_attn.q_a_layernorm.weight",))
+        q_b_key = _find_key_ending(work_weights, ("self_attn.q_b_proj.weight",))
         k_key = _find_key_ending(work_weights, ("self_attn.k_proj.weight",))
         v_key = _find_key_ending(work_weights, ("self_attn.v_proj.weight",))
         o_key = _find_key_ending(work_weights, ("self_attn.o_proj.weight",))
         mla_key = _find_key_ending(work_weights, ("self_attn.kv_a_proj_with_mqa.weight",))
+        kv_a_ln_key = _find_key_ending(work_weights, ("self_attn.kv_a_layernorm.weight",))
+        kv_b_key = _find_key_ending(work_weights, ("self_attn.kv_b_proj.weight",))
 
         r3_transforms = [tr for tr in online_transforms if tr.get("location") == "post_rope_qk"]
 
@@ -551,6 +565,7 @@ def _run_unit_forward(
             return out_t
 
         do_q = collect_metrics or run_quantized
+        need_fp_path = collect_metrics or not run_quantized
         if q_key and k_key and v_key and o_key:
             q_fp, q_q, _ = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
             k_fp, k_q, _ = _record_linear("k_proj", k_key, h_attn_in, h_attn_in, compute_q=do_q)
@@ -596,32 +611,149 @@ def _run_unit_forward(
                     )
                 )
 
-            attn_ctx_fp = _attention_sdpa(q_fp, k_fp, v_fp, num_kv_heads, head_dim)
-            attn_ctx_q = _attention_sdpa(q_q_attn, k_kv_q, v_kv_q, num_kv_heads, head_dim) if do_q else attn_ctx_fp
+            attn_ctx_q = _attention_sdpa(q_q_attn, k_kv_q, v_kv_q, num_kv_heads, head_dim) if do_q else None
+            if need_fp_path:
+                attn_ctx_fp = _attention_sdpa(q_fp, k_fp, v_fp, num_kv_heads, head_dim)
+            else:
+                assert attn_ctx_q is not None
+                attn_ctx_fp = attn_ctx_q
+            if attn_ctx_q is None:
+                attn_ctx_q = attn_ctx_fp
             attn_out_fp, attn_out_q, _ = _record_linear("o_proj", o_key, attn_ctx_fp, attn_ctx_q, compute_q=do_q)
             h_post_attn_fp = x_f + attn_out_fp
             h_post_attn_q = x_f + attn_out_q
-        elif mla_key and q_key:
-            q_fp, q_q, _ = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
-            kv_fp, kv_q, _ = _record_linear("kv_cache", mla_key, h_attn_in, h_attn_in, compute_q=do_q)
-            if o_key:
+        elif mla_key and (q_a_key or q_key):
+            if q_a_key:
+                qa_fp, qa_q, _ = _record_linear("q_proj", q_a_key, h_attn_in, h_attn_in, compute_q=do_q)
+                qa_ln = work_weights.get(q_a_ln_key) if q_a_ln_key else None
+                qa_fp_n = _apply_rmsnorm(qa_fp, qa_ln) if qa_ln is not None else qa_fp
+                qa_q_n = (_apply_rmsnorm(qa_q, qa_ln) if qa_ln is not None else qa_q) if do_q else qa_fp_n
+                if q_b_key:
+                    q_fp, q_q, _ = _record_linear("q_proj", q_b_key, qa_fp_n, qa_q_n, compute_q=do_q)
+                else:
+                    q_fp, q_q = qa_fp_n, qa_q_n
+            else:
+                assert q_key is not None
+                q_fp, q_q, _ = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
+
+            kva_fp, kva_q, _ = _record_linear("k_proj", mla_key, h_attn_in, h_attn_in, compute_q=do_q)
+            eff_rank = _infer_mla_kv_rank(
+                work_weights, mla_key, kv_b_key, kv_a_ln_key, kv_lora_rank, qk_rope_head_dim
+            )
+            if 0 < eff_rank < int(kva_fp.shape[-1]):
+                c_kv_fp_raw, k_pe_fp = kva_fp[..., :eff_rank], kva_fp[..., eff_rank:]
+                c_kv_q_raw, k_pe_q = kva_q[..., :eff_rank], kva_q[..., eff_rank:]
+            else:
+                c_kv_fp_raw, k_pe_fp = kva_fp, None
+                c_kv_q_raw, k_pe_q = kva_q, None
+
+            kva_ln = work_weights.get(kv_a_ln_key) if kv_a_ln_key else None
+            c_kv_fp = _apply_rmsnorm(c_kv_fp_raw, kva_ln) if kva_ln is not None else c_kv_fp_raw
+            c_kv_q = (_apply_rmsnorm(c_kv_q_raw, kva_ln) if kva_ln is not None else c_kv_q_raw) if do_q else c_kv_fp
+
+            if do_q and primary_cfg.kv_cache is not None:
+                c_kv_q, k_pe_q = _fake_quant_mla_pair(c_kv_q, k_pe_q, primary_cfg.kv_cache)
+
+            if collect_metrics:
+                if primary_cfg.kv_cache is not None:
+                    c_iso, k_pe_iso = _fake_quant_mla_pair(c_kv_fp, k_pe_fp, primary_cfg.kv_cache)
+                else:
+                    c_iso, k_pe_iso = c_kv_fp, k_pe_fp
+                c_err = compute_output_error(c_kv_fp, c_iso)
+                if k_pe_fp is not None and k_pe_iso is not None:
+                    p_err = compute_output_error(k_pe_fp, k_pe_iso)
+                    kv_mse = 0.5 * (c_err["mse"] + p_err["mse"])
+                    kv_cos = 0.5 * (c_err["cosine"] + p_err["cosine"])
+                    kv_sqnr = min(c_err["sqnr_db"], p_err["sqnr_db"])
+                    mu_kv = max(
+                        compute_mu_ratio(c_kv_fp)["mu_ratio_max_mean"],
+                        compute_mu_ratio(k_pe_fp)["mu_ratio_max_mean"],
+                    )
+                else:
+                    kv_mse, kv_cos, kv_sqnr = c_err["mse"], c_err["cosine"], c_err["sqnr_db"]
+                    mu_kv = compute_mu_ratio(c_kv_fp)["mu_ratio_max_mean"]
+                kv_rel = math.sqrt(kv_mse) / (float(c_kv_fp.pow(2).mean().sqrt().item()) + 1e-8)
+                sub_records.append(
+                    (
+                        "kv_cache",
+                        {
+                            "mu_ratio_max_mean": mu_kv,
+                            "mu_ratio_p999_mean": 1.0,
+                            "kurtosis": 3.0,
+                            "weight_rel_l2": kv_rel if primary_cfg.kv_cache is not None else 0.0,
+                            "weight_sqnr_db": kv_sqnr,
+                            "output_mse": kv_mse,
+                            "output_cosine": kv_cos,
+                            "output_sqnr_db": kv_sqnr,
+                            "rel_output_err": kv_rel if primary_cfg.kv_cache is not None else 0.0,
+                        },
+                    )
+                )
+
+            if kv_b_key and o_key:
+                kvb_fp, kvb_q, _ = _record_linear("v_proj", kv_b_key, c_kv_fp, c_kv_q, compute_q=do_q)
+                o_in_dim = int(work_weights[o_key].shape[1])
+                attn_ctx_q = (
+                    _compute_mla_sdpa(
+                        q_q,
+                        kvb_q,
+                        k_pe_q,
+                        o_in_dim=o_in_dim,
+                        num_attention_heads=num_attention_heads,
+                        num_kv_heads=num_kv_heads,
+                        head_dim=head_dim,
+                        qk_nope_head_dim=qk_nope_head_dim,
+                        qk_rope_head_dim=qk_rope_head_dim,
+                        v_head_dim=v_head_dim,
+                    )
+                    if do_q
+                    else None
+                )
+                if need_fp_path:
+                    attn_ctx_fp = _compute_mla_sdpa(
+                        q_fp,
+                        kvb_fp,
+                        k_pe_fp,
+                        o_in_dim=o_in_dim,
+                        num_attention_heads=num_attention_heads,
+                        num_kv_heads=num_kv_heads,
+                        head_dim=head_dim,
+                        qk_nope_head_dim=qk_nope_head_dim,
+                        qk_rope_head_dim=qk_rope_head_dim,
+                        v_head_dim=v_head_dim,
+                    )
+                else:
+                    attn_ctx_fp = attn_ctx_q
+                if attn_ctx_q is None:
+                    attn_ctx_q = attn_ctx_fp
+                if attn_ctx_fp is not None and attn_ctx_q is not None:
+                    attn_out_fp, attn_out_q, _ = _record_linear("o_proj", o_key, attn_ctx_fp, attn_ctx_q, compute_q=do_q)
+                    h_post_attn_fp = x_f + attn_out_fp
+                    h_post_attn_q = x_f + attn_out_q
+                else:
+                    h_post_attn_fp = x_f
+                    h_post_attn_q = x_f
+            elif o_key and int(q_fp.shape[-1]) == int(work_weights[o_key].shape[1]):
                 attn_out_fp, attn_out_q, _ = _record_linear("o_proj", o_key, q_fp, q_q, compute_q=do_q)
                 h_post_attn_fp = x_f + attn_out_fp
                 h_post_attn_q = x_f + attn_out_q
             else:
-                h_post_attn_fp = x_f + q_fp + kv_fp[..., : x_f.shape[-1]] if kv_fp.shape[-1] >= x_f.shape[-1] else x_f + q_fp
-                h_post_attn_q = x_f + q_q + kv_q[..., : x_f.shape[-1]] if kv_q.shape[-1] >= x_f.shape[-1] else x_f + q_q
+                h_post_attn_fp = x_f + q_fp if q_fp.shape[-1] == x_f.shape[-1] else x_f
+                h_post_attn_q = x_f + q_q if q_q.shape[-1] == x_f.shape[-1] else x_f
         else:
             h_post_attn_fp = x_f
             h_post_attn_q = x_f
 
-        h_mlp_in_fp = _apply_rmsnorm(h_post_attn_fp, work_weights.get(post_norm_k) if post_norm_k else None)
-        h_mlp_in_q = _apply_rmsnorm(h_post_attn_q, work_weights.get(post_norm_k) if post_norm_k else None) if do_q else h_mlp_in_fp
+        h_mlp_in_q = _apply_rmsnorm(h_post_attn_q, work_weights.get(post_norm_k) if post_norm_k else None)
+        if need_fp_path:
+            h_mlp_in_fp = _apply_rmsnorm(h_post_attn_fp, work_weights.get(post_norm_k) if post_norm_k else None)
+        else:
+            h_mlp_in_fp = h_mlp_in_q
 
         router_key = _find_key_ending(work_weights, (".mlp.gate.weight",))
         if unit.moe_experts:
-            mlp_acc_fp = torch.zeros_like(h_post_attn_fp)
             mlp_acc_q = torch.zeros_like(h_post_attn_q)
+            mlp_acc_fp = torch.zeros_like(h_post_attn_fp) if need_fp_path else mlp_acc_q
 
             # Shared expert
             sh_gate_k = _find_key_ending(work_weights, ("shared_experts.gate_proj.weight", "shared_expert.gate_proj.weight"))
@@ -630,33 +762,36 @@ def _run_unit_forward(
             if sh_gate_k and sh_up_k and sh_down_k:
                 sg_fp, sg_q, _ = _record_linear("shared_expert", sh_gate_k, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
                 su_fp, su_q, _ = _record_linear("shared_expert", sh_up_k, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
-                sd_fp, sd_q, _ = _record_linear(
-                    "shared_expert", sh_down_k, F.silu(sg_fp) * su_fp, F.silu(sg_q) * su_q, compute_q=do_q
-                )
-                mlp_acc_fp = mlp_acc_fp + sd_fp
+                sh_mid_q = F.silu(sg_q) * su_q
+                sh_mid_fp = (F.silu(sg_fp) * su_fp) if need_fp_path else sh_mid_q
+                sd_fp, sd_q, _ = _record_linear("shared_expert", sh_down_k, sh_mid_fp, sh_mid_q, compute_q=do_q)
                 mlp_acc_q = mlp_acc_q + sd_q
+                if need_fp_path:
+                    mlp_acc_fp = mlp_acc_fp + sd_fp
 
             # Router + routed experts
-            flat_fp = h_mlp_in_fp.reshape(-1, h_mlp_in_fp.shape[-1])
             flat_q = h_mlp_in_q.reshape(-1, h_mlp_in_q.shape[-1])
-            routed_flat_fp = torch.zeros_like(flat_fp)
+            flat_fp = h_mlp_in_fp.reshape(-1, h_mlp_in_fp.shape[-1]) if need_fp_path else flat_q
             routed_flat_q = torch.zeros_like(flat_q)
+            routed_flat_fp = torch.zeros_like(flat_fp) if need_fp_path else routed_flat_q
 
             if router_key:
                 r_fp, r_q, _ = _record_linear("moe_router", router_key, flat_fp, flat_q, compute_q=do_q)
-                probs_fp = F.softmax(r_fp, dim=-1)
                 probs_q = F.softmax(r_q, dim=-1)
-                top_k = min(2, probs_fp.shape[-1])
-                vals_fp, idx_fp = torch.topk(probs_fp, k=top_k, dim=-1)
+                top_k = max(1, min(int(num_experts_per_tok), probs_q.shape[-1]))
                 vals_q, idx_q = torch.topk(probs_q, k=top_k, dim=-1)
-                vals_fp = vals_fp / vals_fp.sum(dim=-1, keepdim=True).clamp(min=1e-8)
                 vals_q = vals_q / vals_q.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+                if need_fp_path:
+                    probs_fp = F.softmax(r_fp, dim=-1)
+                    vals_fp, idx_fp = torch.topk(probs_fp, k=top_k, dim=-1)
+                    vals_fp = vals_fp / vals_fp.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+                else:
+                    vals_fp, idx_fp = vals_q, idx_q
             else:
                 top_k = 1
-                idx_fp = torch.zeros((flat_fp.shape[0], 1), dtype=torch.long, device=device)
-                idx_q = idx_fp
-                vals_fp = torch.ones((flat_fp.shape[0], 1), dtype=torch.float32, device=device)
-                vals_q = vals_fp
+                idx_q = torch.zeros((flat_q.shape[0], 1), dtype=torch.long, device=device)
+                vals_q = torch.ones((flat_q.shape[0], 1), dtype=torch.float32, device=device)
+                idx_fp, vals_fp = idx_q, vals_q
 
             local_expert_ids = sorted(
                 eid for eid in unit.moe_experts
@@ -670,9 +805,14 @@ def _run_unit_forward(
                 if ek_gate not in work_weights or ek_up not in work_weights or ek_down not in work_weights:
                     continue
 
-                mask_fp = idx_fp == eid
-                tok_fp = mask_fp.any(dim=-1).nonzero(as_tuple=False).reshape(-1)
-                in_e_fp = flat_fp[tok_fp] if tok_fp.numel() > 0 else flat_fp[:0]
+                if need_fp_path:
+                    mask_fp = idx_fp == eid
+                    tok_fp = mask_fp.any(dim=-1).nonzero(as_tuple=False).reshape(-1)
+                    in_e_fp = flat_fp[tok_fp] if tok_fp.numel() > 0 else flat_fp[:0]
+                else:
+                    mask_fp = idx_q == eid
+                    tok_fp = mask_fp.any(dim=-1).nonzero(as_tuple=False).reshape(-1)
+                    in_e_fp = flat_q[:0]
 
                 if collect_metrics and not run_quantized:
                     # Keep routed token slice aligned to FP routing when probing per-expert output error.
@@ -686,14 +826,10 @@ def _run_unit_forward(
 
                 eg_fp, eg_q, _ = _record_linear("routed_expert", ek_gate, in_e_fp, in_e_q, compute_q=do_q)
                 eu_fp, eu_q, _ = _record_linear("routed_expert", ek_up, in_e_fp, in_e_q, compute_q=do_q)
-                ed_fp, ed_q, _ = _record_linear(
-                    "routed_expert",
-                    ek_down,
-                    F.silu(eg_fp) * eu_fp,
-                    F.silu(eg_q) * eu_q,
-                    compute_q=do_q,
-                )
-                if tok_fp.numel() > 0:
+                e_mid_q = F.silu(eg_q) * eu_q
+                e_mid_fp = (F.silu(eg_fp) * eu_fp) if need_fp_path else e_mid_q
+                ed_fp, ed_q, _ = _record_linear("routed_expert", ek_down, e_mid_fp, e_mid_q, compute_q=do_q)
+                if need_fp_path and tok_fp.numel() > 0:
                     w_tok_fp = (vals_fp[tok_fp] * mask_fp[tok_fp].to(torch.float32)).sum(dim=-1, keepdim=True)
                     routed_flat_fp.index_add_(0, tok_fp, ed_fp * w_tok_fp)
                 if tok_q.numel() > 0:
@@ -701,14 +837,18 @@ def _run_unit_forward(
                     routed_flat_q.index_add_(0, tok_q, ed_q * w_tok_q)
 
             if dist_ctx is not None and dist_ctx.is_distributed and dist_ctx.world_size > 1:
-                dist.all_reduce(routed_flat_fp, op=dist.ReduceOp.SUM)
+                if need_fp_path:
+                    dist.all_reduce(routed_flat_fp, op=dist.ReduceOp.SUM)
                 if do_q:
                     dist.all_reduce(routed_flat_q, op=dist.ReduceOp.SUM)
 
-            mlp_acc_fp = mlp_acc_fp + routed_flat_fp.reshape_as(h_post_attn_fp)
             mlp_acc_q = mlp_acc_q + routed_flat_q.reshape_as(h_post_attn_q)
-            y_fp_out = h_post_attn_fp + mlp_acc_fp
             y_q_out = h_post_attn_q + mlp_acc_q
+            if need_fp_path:
+                mlp_acc_fp = mlp_acc_fp + routed_flat_fp.reshape_as(h_post_attn_fp)
+                y_fp_out = h_post_attn_fp + mlp_acc_fp
+            else:
+                y_fp_out = y_q_out
         else:
             g_key = _find_key_ending(work_weights, ("mlp.gate_proj.weight",))
             u_key = _find_key_ending(work_weights, ("mlp.up_proj.weight",))
@@ -716,9 +856,9 @@ def _run_unit_forward(
             if g_key and u_key and d_key:
                 gf_fp, gf_q, _ = _record_linear("gate_proj", g_key, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
                 uf_fp, uf_q, _ = _record_linear("up_proj", u_key, h_mlp_in_fp, h_mlp_in_q, compute_q=do_q)
-                df_fp, df_q, _ = _record_linear(
-                    "down_proj", d_key, F.silu(gf_fp) * uf_fp, F.silu(gf_q) * uf_q, compute_q=do_q
-                )
+                d_mid_q = F.silu(gf_q) * uf_q
+                d_mid_fp = (F.silu(gf_fp) * uf_fp) if need_fp_path else d_mid_q
+                df_fp, df_q, _ = _record_linear("down_proj", d_key, d_mid_fp, d_mid_q, compute_q=do_q)
                 y_fp_out = h_post_attn_fp + df_fp
                 y_q_out = h_post_attn_q + df_q
             else:
@@ -849,6 +989,7 @@ def run_sensitivity_diagnosis(
         engine.cache.evict(unit.name)
 
     tied_cache: dict[str, torch.Tensor] = {}
+    final_norm_cache: dict[str, torch.Tensor] = {}
 
     def _resolve_tied(unit: LayerUnit, device: torch.device) -> torch.Tensor | None:
         if not unit.tied_to:
@@ -867,6 +1008,72 @@ def run_sensitivity_diagnosis(
                     return tied_cache[unit.tied_to].to(device)
         return None
 
+    def _resolve_final_norm(device: torch.device) -> torch.Tensor | None:
+        if final_norm_cache:
+            return next(iter(final_norm_cache.values())).to(device)
+        if loader is not None:
+            fn_unit = next((u for u in topo.units if u.kind == "final_norm"), None)
+            if fn_unit is not None:
+                fn_weights = loader.load_unit_tensors(fn_unit, decode=True, device=device)
+                for k, v in fn_weights.items():
+                    if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight", ".weight")):
+                        final_norm_cache[k] = v.detach().cpu()
+                        return v.to(device)
+        return None
+
+    lm_head_unit = next((u for u in topo.units if u.kind == "lm_head"), None)
+    if (
+        engine.forward_mode == "pp"
+        and engine.dist_ctx.is_distributed
+        and engine.dist_ctx.world_size > 1
+        and engine.transport.mode == "rank0_scatter_gather"
+        and lm_head_unit is not None
+    ):
+        all_names = [u.name for u in topo.units]
+        owner_r = next(
+            (
+                r
+                for r in range(engine.dist_ctx.world_size)
+                if lm_head_unit.name in partition_layers(all_names, engine.dist_ctx.world_size, r)
+            ),
+            None,
+        )
+        if owner_r is not None and owner_r != 0:
+            if lm_head_unit.tied_to is not None:
+                if engine.dist_ctx.rank == 0:
+                    tw = _resolve_tied(lm_head_unit, engine.dist_ctx.device)
+                    _send_tensor_dict(
+                        {lm_head_unit.tied_to: tw} if tw is not None else {},
+                        dst=owner_r,
+                        device=engine.dist_ctx.device,
+                    )
+                elif engine.dist_ctx.rank == owner_r:
+                    recvd = _recv_tensor_dict(src=0, device=engine.dist_ctx.device)
+                    for k, v in recvd.items():
+                        tied_cache[k] = v.detach().cpu()
+            if base_recipe.stage0_transform is not None and not topo.tie_word_embeddings:
+                if engine.dist_ctx.rank == 0:
+                    fnw = _resolve_final_norm(engine.dist_ctx.device)
+                    _send_tensor_dict(
+                        {"final_norm": fnw} if fnw is not None else {},
+                        dst=owner_r,
+                        device=engine.dist_ctx.device,
+                    )
+                elif engine.dist_ctx.rank == owner_r:
+                    recvd = _recv_tensor_dict(src=0, device=engine.dist_ctx.device)
+                    for k, v in recvd.items():
+                        final_norm_cache[k] = v.detach().cpu()
+
+    topo_fwd_kwargs = {
+        "num_attention_heads": topo.num_attention_heads,
+        "kv_lora_rank": topo.kv_lora_rank,
+        "qk_nope_head_dim": topo.qk_nope_head_dim,
+        "qk_rope_head_dim": topo.qk_rope_head_dim,
+        "v_head_dim": topo.v_head_dim,
+        "num_experts_per_tok": topo.num_experts_per_tok,
+        "fold_final_norm": (not topo.tie_word_embeddings),
+    }
+
     def _stage1a_fn(
         unit: LayerUnit,
         weights: dict[str, torch.Tensor],
@@ -876,7 +1083,12 @@ def run_sensitivity_diagnosis(
             for k, v in weights.items():
                 if k.endswith(".weight"):
                     tied_cache[k] = v.detach().cpu()
+        elif unit.kind == "final_norm":
+            for k, v in weights.items():
+                if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight", ".weight")):
+                    final_norm_cache[k] = v.detach().cpu()
         tied_w = _resolve_tied(unit, batch.hidden_states.device)
+        fn_w = _resolve_final_norm(batch.hidden_states.device) if (unit.kind == "lm_head" and base_recipe.stage0_transform is not None) else None
         with torch.no_grad():
             out_batch, metrics = _run_unit_forward(
                 unit,
@@ -889,6 +1101,8 @@ def run_sensitivity_diagnosis(
                 run_quantized=False,
                 dist_ctx=(engine.dist_ctx if engine.forward_mode == "layer_stream" else None),
                 tied_embed_weight=tied_w,
+                final_norm_weight=fn_w,
+                **topo_fwd_kwargs,
             )
         logits = out_batch.hidden_states.detach().cpu() if unit.kind == "lm_head" else None
         assert metrics is not None
@@ -940,6 +1154,7 @@ def run_sensitivity_diagnosis(
             for nxt in topo.units[start_idx + 1 :]:
                 nxt_weights = fetch_fn(nxt)
                 nxt_tied = _resolve_tied(nxt, device)
+                nxt_fn = _resolve_final_norm(device) if (nxt.kind == "lm_head" and base_recipe.stage0_transform is not None) else None
                 with torch.no_grad():
                     curr_batch, _ = _run_unit_forward(
                         nxt,
@@ -951,6 +1166,8 @@ def run_sensitivity_diagnosis(
                         collect_metrics=False,
                         run_quantized=False,
                         tied_embed_weight=nxt_tied,
+                        final_norm_weight=nxt_fn,
+                        **topo_fwd_kwargs,
                     )
                 nxt_weights.clear()
             logits_q = curr_batch.hidden_states.detach().cpu()
@@ -965,6 +1182,7 @@ def run_sensitivity_diagnosis(
             ) -> dict[str, float]:
                 device = cached_batch.hidden_states.device
                 tied_w = _resolve_tied(unit, device)
+                fn_w = _resolve_final_norm(device) if (unit.kind == "lm_head" and base_recipe.stage0_transform is not None) else None
                 with torch.no_grad():
                     curr_batch, _ = _run_unit_forward(
                         unit,
@@ -976,7 +1194,11 @@ def run_sensitivity_diagnosis(
                         collect_metrics=False,
                         run_quantized=True,
                         tied_embed_weight=tied_w,
+                        final_norm_weight=fn_w,
+                        **topo_fwd_kwargs,
                     )
+                weights.clear()
+                del tied_w, fn_w
                 return _replay_tail(
                     unit_idx_map[unit.name],
                     curr_batch,
@@ -985,12 +1207,42 @@ def run_sensitivity_diagnosis(
 
             topk_e2e = engine.run_layer_parallel(loader, suspect_names, _replay_worker, prefetch=True)
         else:
+            if (
+                engine.dist_ctx.is_distributed
+                and engine.dist_ctx.world_size > 1
+                and lm_head_unit is not None
+            ):
+                need_tied = lm_head_unit.tied_to is not None
+                need_fn = base_recipe.stage0_transform is not None and not topo.tie_word_embeddings
+                if need_tied or need_fn:
+                    for r in range(1, engine.dist_ctx.world_size):
+                        if engine.dist_ctx.rank == 0:
+                            payload: dict[str, torch.Tensor] = {}
+                            if need_tied and lm_head_unit.tied_to is not None:
+                                tw = _resolve_tied(lm_head_unit, engine.dist_ctx.device)
+                                if tw is not None:
+                                    payload[f"__tied__::{lm_head_unit.tied_to}"] = tw
+                            if need_fn:
+                                fnw = _resolve_final_norm(engine.dist_ctx.device)
+                                if fnw is not None:
+                                    payload["__norm__::final_norm"] = fnw
+                            _send_tensor_dict(payload, dst=r, device=engine.dist_ctx.device)
+                        elif engine.dist_ctx.rank == r:
+                            recvd = _recv_tensor_dict(src=0, device=engine.dist_ctx.device)
+                            for k, v in recvd.items():
+                                if k.startswith("__tied__::"):
+                                    tied_cache.setdefault(k[len("__tied__::") :], v.detach().cpu())
+                                elif k.startswith("__norm__::"):
+                                    final_norm_cache.setdefault(k[len("__norm__::") :], v.detach().cpu())
+
             def _quant_step_worker(
                 unit: LayerUnit,
                 weights: dict[str, torch.Tensor],
                 cached_batch: ActivationBatch,
             ) -> torch.Tensor:
-                tied_w = _resolve_tied(unit, cached_batch.hidden_states.device)
+                device = cached_batch.hidden_states.device
+                tied_w = _resolve_tied(unit, device)
+                fn_w = _resolve_final_norm(device) if (unit.kind == "lm_head" and base_recipe.stage0_transform is not None) else None
                 with torch.no_grad():
                     out_b, _ = _run_unit_forward(
                         unit,
@@ -1002,6 +1254,8 @@ def run_sensitivity_diagnosis(
                         collect_metrics=False,
                         run_quantized=True,
                         tied_embed_weight=tied_w,
+                        final_norm_weight=fn_w,
+                        **topo_fwd_kwargs,
                     )
                 return out_b.hidden_states.detach().cpu()
 

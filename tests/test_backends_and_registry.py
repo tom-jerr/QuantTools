@@ -575,3 +575,268 @@ def test_llm_compressor_and_auto_round_adapters_contract_with_mocks(monkeypatch:
     assert res_het_ar.tensors["model.layers.0.self_attn.q_proj.weight_scale"].shape == (64, 1)
     assert res_het_ar.tensors["model.layers.0.mlp.shared_experts.gate_proj.weight_scale"].shape == (64, 4)
     assert len(res_het_ar.config_groups) == 3
+
+
+def test_submodule_calibration_inputs_gqa_mla_and_rotated_down_lm_head_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from quantools.backends.native_rtn import compute_module_calibration_input
+
+    torch.manual_seed(42)
+
+    # 1. GQA unit where o_proj.in_features (128) != hidden_size (64) and down_proj inter == hidden_size (64)
+    h, num_heads, num_kv_heads, head_dim = 64, 4, 2, 32
+    q_dim, kv_dim, inter = num_heads * head_dim, num_kv_heads * head_dim, 64
+    gqa_weights: dict[str, torch.Tensor] = {
+        "model.layers.0.input_layernorm.weight": torch.linspace(0.5, 2.0, h, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.q_proj.weight": (torch.randn(q_dim, h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.self_attn.k_proj.weight": (torch.randn(kv_dim, h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.self_attn.v_proj.weight": (torch.randn(kv_dim, h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.self_attn.o_proj.weight": (torch.randn(h, q_dim) * 0.05).to(torch.bfloat16),
+        "model.layers.0.post_attention_layernorm.weight": torch.linspace(2.0, 0.5, h, dtype=torch.bfloat16),
+        "model.layers.0.mlp.gate_proj.weight": (torch.randn(inter, h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.mlp.up_proj.weight": (torch.randn(inter, h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.mlp.down_proj.weight": (torch.randn(h, inter) * 0.05).to(torch.bfloat16),
+    }
+    gqa_unit = LayerUnit(
+        index=0,
+        name="model.layers.0",
+        kind="decoder",
+        tensor_refs={k: TensorRef(key=k, shard_file="s.safetensors") for k in gqa_weights},
+    )
+    x_gqa = torch.randn(2, 4, h, dtype=torch.bfloat16) * 0.2
+    calib_gqa = ActivationBatch(hidden_states=x_gqa)
+
+    o_in = compute_module_calibration_input(
+        "model.layers.0.self_attn.o_proj.weight",
+        x_gqa,
+        gqa_weights,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        num_attention_heads=num_heads,
+    )
+    assert o_in is not None and o_in.shape == (2, 4, q_dim)
+
+    d_in = compute_module_calibration_input(
+        "model.layers.0.mlp.down_proj.weight",
+        x_gqa,
+        gqa_weights,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        num_attention_heads=num_heads,
+    )
+    assert d_in is not None and d_in.shape[-1] == inter
+    assert not torch.allclose(d_in.float().reshape(-1, inter)[:4], x_gqa.float().reshape(-1, h)[:4])
+
+    # 2. MLA unit (q_a_proj -> q_a_layernorm -> q_b_proj, kv_a_proj_with_mqa -> kv_a_layernorm -> kv_b_proj -> o_proj)
+    mla_h, q_rank, kv_rank, n_heads, nope_d, rope_d, v_d = 64, 32, 32, 4, 16, 8, 16
+    mla_weights: dict[str, torch.Tensor] = {
+        "model.layers.0.input_layernorm.weight": torch.ones(mla_h, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.q_a_proj.weight": (torch.randn(q_rank, mla_h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.self_attn.q_a_layernorm.weight": torch.ones(q_rank, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.q_b_proj.weight": (torch.randn(n_heads * (nope_d + rope_d), q_rank) * 0.05).to(torch.bfloat16),
+        "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": (torch.randn(kv_rank + rope_d, mla_h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.self_attn.kv_a_layernorm.weight": torch.ones(kv_rank, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.kv_b_proj.weight": (torch.randn(n_heads * (nope_d + v_d), kv_rank) * 0.05).to(torch.bfloat16),
+        "model.layers.0.self_attn.o_proj.weight": (torch.randn(mla_h, n_heads * v_d) * 0.05).to(torch.bfloat16),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones(mla_h, dtype=torch.bfloat16),
+        "model.layers.0.mlp.gate_proj.weight": (torch.randn(64, mla_h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.mlp.up_proj.weight": (torch.randn(64, mla_h) * 0.05).to(torch.bfloat16),
+        "model.layers.0.mlp.down_proj.weight": (torch.randn(mla_h, 64) * 0.05).to(torch.bfloat16),
+    }
+    mla_unit = LayerUnit(
+        index=0,
+        name="model.layers.0",
+        kind="decoder",
+        tensor_refs={k: TensorRef(key=k, shard_file="s.safetensors") for k in mla_weights},
+    )
+    mla_kw = dict(
+        num_kv_heads=n_heads,
+        head_dim=v_d,
+        is_mla=True,
+        num_attention_heads=n_heads,
+        kv_lora_rank=kv_rank,
+        qk_nope_head_dim=nope_d,
+        qk_rope_head_dim=rope_d,
+        v_head_dim=v_d,
+    )
+    qb_in = compute_module_calibration_input("model.layers.0.self_attn.q_b_proj.weight", x_gqa, mla_weights, **mla_kw)
+    kvb_in = compute_module_calibration_input("model.layers.0.self_attn.kv_b_proj.weight", x_gqa, mla_weights, **mla_kw)
+    assert qb_in is not None and qb_in.shape == (2, 4, q_rank)
+    assert kvb_in is not None and kvb_in.shape == (2, 4, kv_rank)
+
+    # Ensure all 3 backends run cleanly on both GQA (o_proj.in_features=128 != 64) and MLA without shape crashes
+    lc_seen: dict[str, torch.Tensor | None] = {}
+    ar_seen: dict[str, torch.Tensor] = {}
+
+    # Custom mock llmcompressor capturing exact inputs fed to each module
+    lc_root = types.ModuleType("llmcompressor")
+    lc_mods = types.ModuleType("llmcompressor.modifiers")
+    lc_q = types.ModuleType("llmcompressor.modifiers.quantization")
+
+    class _SpyModifier:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def quantize_module(self, module: torch.nn.Module, inputs: torch.Tensor | None = None) -> None:
+            mod_name = getattr(module, "module_name", "")
+            lc_seen[mod_name] = inputs.detach().clone() if inputs is not None else None
+            if inputs is not None:
+                _ = module(inputs)
+
+    lc_q.QuantizationModifier = _SpyModifier  # type: ignore[attr-defined]
+    lc_q.GPTQModifier = _SpyModifier  # type: ignore[attr-defined]
+    lc_mods.quantization = lc_q  # type: ignore[attr-defined]
+    lc_root.modifiers = lc_mods  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "llmcompressor", lc_root)
+    monkeypatch.setitem(sys.modules, "llmcompressor.modifiers", lc_mods)
+    monkeypatch.setitem(sys.modules, "llmcompressor.modifiers.quantization", lc_q)
+
+    # Custom mock auto_round hooking nn.Linear to capture actual module inputs
+    ar_pkg = types.ModuleType("auto_round")
+
+    class _SpyAutoRound:
+        def __init__(self, model: torch.nn.Module, **kwargs: Any) -> None:
+            self.model = model
+            self.dataloader = kwargs.get("dataloader") or []
+
+        def quantize(self) -> tuple[torch.nn.Module, dict[str, Any]]:
+            hooks = []
+            for name, sub in self.model.named_modules():
+                if isinstance(sub, torch.nn.Linear):
+                    def _make_hook(nm: str):
+                        def _hk(_mod: torch.nn.Module, inp: tuple[torch.Tensor, ...], _out: Any) -> None:
+                            ar_seen[nm] = inp[0].detach().clone()
+                        return _hk
+                    hooks.append(sub.register_forward_hook(_make_hook(name)))
+            try:
+                with torch.no_grad():
+                    for b in self.dataloader:
+                        self.model(b)
+            finally:
+                for hk in hooks:
+                    hk.remove()
+            return self.model, {}
+
+    ar_pkg.AutoRound = _SpyAutoRound  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "auto_round", ar_pkg)
+
+    for bname, algo in [("native_rtn", "rtn"), ("llm_compressor", "gptq"), ("auto_round", "autoround")]:
+        cfg_gqa = ResolvedModuleConfig(
+            unit_name="model.layers.0",
+            module_name="model.layers.0",
+            scheme=QuantScheme(
+                backend=bname, algorithm=algo, w_bits=4, group_size=32, a_bits=8, a_type="int", a_dynamic=False, a_strategy="tensor"
+            ),
+        )
+        cfg_mla = ResolvedModuleConfig(
+            unit_name="model.layers.0",
+            module_name="model.layers.0",
+            scheme=QuantScheme(
+                backend=bname, algorithm=algo, w_bits=4, group_size=32, a_bits=8, a_type="int", a_dynamic=False, a_strategy="tensor"
+            ),
+        )
+        res_gqa = DEFAULT_REGISTRY.get(bname).quantize_unit(
+            gqa_unit, gqa_weights, calib_gqa, cfg_gqa, DistContext(), num_kv_heads=num_kv_heads, head_dim=head_dim, num_attention_heads=num_heads
+        )
+        assert "model.layers.0.self_attn.o_proj.input_scale" in res_gqa.tensors
+        res_mla = DEFAULT_REGISTRY.get(bname).quantize_unit(mla_unit, mla_weights, calib_gqa, cfg_mla, DistContext(), **mla_kw)
+        assert "model.layers.0.self_attn.q_b_proj.input_scale" in res_mla.tensors
+        assert "model.layers.0.self_attn.kv_b_proj.input_scale" in res_mla.tensors
+
+    # 3. Critical #3: outlier-heavy rotated down_proj (R4) and lm_head calibrate smaller static input_scale across ALL 3 backends
+    down_weights = {
+        "model.layers.0.input_layernorm.weight": torch.ones(h, dtype=torch.bfloat16),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones(h, dtype=torch.bfloat16),
+        "model.layers.0.mlp.gate_proj.weight": torch.full((inter, h), 0.25, dtype=torch.bfloat16),
+        "model.layers.0.mlp.up_proj.weight": torch.zeros((inter, h), dtype=torch.bfloat16),
+        "model.layers.0.mlp.down_proj.weight": (torch.randn(h, inter) * 0.05).to(torch.bfloat16),
+    }
+    # Force huge positive channel-0 outlier in silu(gate(x)) * up(x)
+    down_weights["model.layers.0.mlp.up_proj.weight"][0, :] = 12.0
+    down_weights["model.layers.0.mlp.up_proj.weight"][1:, :] = 0.05
+    down_unit = LayerUnit(
+        index=0,
+        name="model.layers.0",
+        kind="decoder",
+        tensor_refs={k: TensorRef(key=k, shard_file="s.safetensors") for k in down_weights},
+    )
+    x_pos = torch.full((2, 4, h), 1.0, dtype=torch.bfloat16)
+    x_pos[..., 0] = 2.0
+    calib_down = ActivationBatch(hidden_states=x_pos)
+
+    lm_unit = LayerUnit(
+        index=1,
+        name="lm_head",
+        kind="lm_head",
+        tensor_refs={"lm_head.weight": TensorRef(key="lm_head.weight", shard_file="s.safetensors")},
+        tied_to=None,
+    )
+    lm_weights = {"lm_head.weight": (torch.randn(32, h) * 0.05).to(torch.bfloat16)}
+    x_lm_out = torch.randn(2, 4, h, dtype=torch.bfloat16) * 0.1
+    x_lm_out[..., 0] = 40.0
+    calib_lm = ActivationBatch(hidden_states=x_lm_out)
+
+    for bname, algo in [("native_rtn", "rtn"), ("llm_compressor", "gptq"), ("auto_round", "autoround")]:
+        scheme = QuantScheme(
+            backend=bname, algorithm=algo, w_bits=4, group_size=32, a_bits=8, a_type="int", a_dynamic=False, a_strategy="tensor"
+        )
+        # Unrotated vs Hadamard R4 & SpinQuant R4 on down_proj
+        res_down_plain = DEFAULT_REGISTRY.get(bname).quantize_unit(
+            down_unit,
+            down_weights,
+            calib_down,
+            ResolvedModuleConfig(unit_name=down_unit.name, module_name=down_unit.name, scheme=scheme),
+            DistContext(),
+        )
+        for rot_method in ("hadamard", "spinquant"):
+            res_down_rot = DEFAULT_REGISTRY.get(bname).quantize_unit(
+                down_unit,
+                down_weights,
+                calib_down,
+                ResolvedModuleConfig(
+                    unit_name=down_unit.name,
+                    module_name=down_unit.name,
+                    scheme=scheme,
+                    transform=TransformConfig(
+                        method=rot_method, scope="unit_local", block_size=32, mode="auto_fuse_or_online", steps=10
+                    ),
+                ),
+                DistContext(),
+            )
+            s_plain = float(res_down_plain.tensors["model.layers.0.mlp.down_proj.input_scale"].item())
+            s_rot = float(res_down_rot.tensors["model.layers.0.mlp.down_proj.input_scale"].item())
+            assert s_rot < s_plain * 0.5, f"{bname}/{rot_method} down_proj input_scale did not shrink: {s_rot} vs {s_plain}"
+            if bname == "llm_compressor":
+                assert lc_seen["model.layers.0.mlp.down_proj"].abs().max().item() < s_plain * 127.0 * 0.5
+            elif bname == "auto_round":
+                assert ar_seen["mlp.down_proj"].abs().max().item() < s_plain * 127.0 * 0.5
+
+        # Unrotated vs Hadamard & SpinQuant on lm_head
+        res_lm_plain = DEFAULT_REGISTRY.get(bname).quantize_unit(
+            lm_unit,
+            lm_weights,
+            calib_lm,
+            ResolvedModuleConfig(unit_name="lm_head", module_name="lm_head", scheme=scheme),
+            DistContext(),
+        )
+        for rot_method in ("hadamard", "spinquant"):
+            res_lm_rot = DEFAULT_REGISTRY.get(bname).quantize_unit(
+                lm_unit,
+                lm_weights,
+                calib_lm,
+                ResolvedModuleConfig(
+                    unit_name="lm_head",
+                    module_name="lm_head",
+                    scheme=scheme,
+                    transform=TransformConfig(
+                        method=rot_method, scope="unit_local", block_size=32, mode="auto_fuse_or_online", steps=10
+                    ),
+                ),
+                DistContext(),
+            )
+            lm_plain_s = float(res_lm_plain.tensors["lm_head.input_scale"].item())
+            lm_rot_s = float(res_lm_rot.tensors["lm_head.input_scale"].item())
+            assert lm_rot_s < lm_plain_s * 0.5, f"{bname}/{rot_method} lm_head input_scale did not shrink: {lm_rot_s} vs {lm_plain_s}"
+            if bname == "auto_round":
+                assert ar_seen["lm_head"].abs().max().item() < 20.0

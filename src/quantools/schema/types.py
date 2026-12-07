@@ -14,6 +14,7 @@ class TensorRef:
     shard_file: str
     scale_key: str | None = None
     global_scale_key: str | None = None
+    shape_key: str | None = None
     source_format: str = "bf16"
 
 

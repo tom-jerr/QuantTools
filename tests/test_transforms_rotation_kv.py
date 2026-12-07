@@ -691,3 +691,22 @@ def test_r2_r3_gqa_head_dim_and_r4_spinquant_and_mode_equivalence() -> None:
     )
     r3_large = next(t for t in res_r3_large.online_transforms if t.get("role") == "R3")
     assert r3_large["block_size"] <= 128
+
+
+def test_stage0_r1_rejects_online_only_and_spinquant() -> None:
+    unit = LayerUnit(index=0, name="model.layers.0", kind="decoder")
+    weights = {"model.layers.0.self_attn.q_proj.weight": torch.randn(32, 32)}
+    with pytest.raises(ValueError, match="online_only"):
+        apply_unit_rotation(
+            unit,
+            weights,
+            calib_inputs=None,
+            cfg=TransformConfig(method="hadamard", scope="stage0_global", block_size=16, mode="online_only"),
+        )
+    with pytest.raises(ValueError, match="spinquant"):
+        apply_unit_rotation(
+            unit,
+            weights,
+            calib_inputs=torch.randn(2, 32),
+            cfg=TransformConfig(method="spinquant", scope="stage0_global", block_size=16, mode="offline_only"),
+        )

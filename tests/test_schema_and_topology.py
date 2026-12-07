@@ -211,6 +211,36 @@ def test_parse_topology_single_safetensors_and_mla(tmp_path: Path) -> None:
     assert [u.kind for u in topo.units] == ["embed", "decoder", "final_norm", "lm_head"]
     assert topo.units[1].tensor_refs["model.layers.0.self_attn.kv_a_proj_with_mqa.weight"].shard_file == "model.safetensors"
 
+    # DeepSeek-V3/R1 style MLA config without head_dim must use v_head_dim and expose MLA dims.
+    v3_dir = tmp_path / "deepseek_v3_cfg"
+    v3_dir.mkdir()
+    save_file(tensors, v3_dir / "model.safetensors")
+    (v3_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v3",
+                "num_hidden_layers": 1,
+                "hidden_size": 96,  # 96 // 4 = 24 != v_head_dim (16)!
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "kv_lora_rank": 32,
+                "qk_nope_head_dim": 16,
+                "qk_rope_head_dim": 8,
+                "v_head_dim": 16,
+                "num_experts_per_tok": 2,
+                "tie_word_embeddings": False,
+            }
+        )
+    )
+    v3_topo = parse_topology(v3_dir)
+    assert v3_topo.is_mla is True
+    assert v3_topo.head_dim == 16
+    assert v3_topo.kv_lora_rank == 32
+    assert v3_topo.qk_nope_head_dim == 16
+    assert v3_topo.qk_rope_head_dim == 8
+    assert v3_topo.v_head_dim == 16
+    assert v3_topo.num_attention_heads == 4
+
 
 def test_core_dataclasses_instantiation() -> None:
     batch = ActivationBatch(hidden_states=torch.zeros(2, 4, 8))
