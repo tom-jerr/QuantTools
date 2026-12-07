@@ -5,16 +5,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from quantools.schema.recipe import TransformConfig
 from quantools.schema.types import LayerUnit
 
-_RESIDUAL_INPUT_SUFFIXES = (
+_ATTN_RESIDUAL_INPUT_SUFFIXES = (
     "q_proj.weight",
     "k_proj.weight",
     "v_proj.weight",
     "q_a_proj.weight",
     "kv_a_proj_with_mqa.weight",
+)
+_MLP_RESIDUAL_INPUT_SUFFIXES = (
     "gate_proj.weight",
     "up_proj.weight",
     "mlp.gate.weight",
@@ -51,6 +54,28 @@ def _resolve_block_size(cfg_block_size: int | None, dim: int) -> int:
         return _validate_block_size(cfg_block_size, dim)
     largest_pow2_factor = dim & -dim
     return min(largest_pow2_factor, 128)
+
+
+def _resolve_head_block_size(
+    cfg_block_size: int | None,
+    head_dim: int | None,
+    fallback_dim: int,
+) -> int:
+    if head_dim is not None:
+        if head_dim <= 0:
+            raise ValueError(f"head_dim ({head_dim}) must be positive")
+        if cfg_block_size is not None:
+            _validate_block_size(cfg_block_size)
+            if cfg_block_size > head_dim or head_dim % cfg_block_size != 0:
+                raise ValueError(
+                    f"Attention head_dim={head_dim} must be >= and divisible by block_size={cfg_block_size}"
+                )
+            _validate_block_size(cfg_block_size, fallback_dim)
+            return cfg_block_size
+        bs = head_dim & -head_dim
+        _validate_block_size(bs, fallback_dim)
+        return bs
+    return _resolve_block_size(cfg_block_size, fallback_dim)
 
 
 def hadamard_matrix(
@@ -212,6 +237,14 @@ def _infer_feature_dim(
     raise ValueError("Cannot infer feature dimension from empty weights and calib_inputs=None")
 
 
+def _fold_rmsnorm_into_weight(w: torch.Tensor, norm_weight: torch.Tensor | None) -> torch.Tensor:
+    if norm_weight is None:
+        return w
+    return (w.to(torch.float32) * norm_weight.to(device=w.device, dtype=torch.float32).unsqueeze(0)).to(
+        dtype=w.dtype
+    )
+
+
 def _apply_tied_unit_rotation(
     unit: LayerUnit,
     out_weights: dict[str, torch.Tensor],
@@ -260,6 +293,48 @@ def _apply_stage0_global_rotation(
     calib_inputs: torch.Tensor | None,
     cfg: TransformConfig,
 ) -> RotationResult:
+    # Tied lm_head under Stage-0 R1 inherits E @ R1 from embed_tokens; never double-rotate or fail offline_only.
+    if unit.tied_to is not None:
+        tied_w = out_weights.get(unit.tied_to)
+        dim = int(tied_w.shape[-1]) if tied_w is not None else _infer_feature_dim(out_weights, calib_inputs, cfg)
+        bs = _resolve_block_size(cfg.block_size, dim)
+        if calib_inputs is not None:
+            _validate_block_size(bs, int(calib_inputs.shape[-1]))
+        seed = _resolve_seed(cfg)
+        if cfg.mode == "online_only":
+            return RotationResult(
+                weights=out_weights,
+                online_transforms=[
+                    {
+                        "target": unit.name,
+                        "location": "input",
+                        "type": "hadamard",
+                        "block_size": bs,
+                        "sign_seed": seed,
+                        "scope": "stage0_global",
+                        "role": "R1",
+                        "inherited_from": unit.tied_to,
+                    }
+                ],
+                fused_records=[],
+            )
+        return RotationResult(
+            weights=out_weights,
+            online_transforms=[],
+            fused_records=[
+                {
+                    "target": unit.name,
+                    "location": "input",
+                    "type": "hadamard",
+                    "block_size": bs,
+                    "sign_seed": seed,
+                    "scope": "stage0_global",
+                    "role": "R1",
+                    "inherited_from": unit.tied_to,
+                }
+            ],
+        )
+
     dim = _infer_feature_dim(out_weights, calib_inputs, cfg)
     bs = _resolve_block_size(cfg.block_size, dim)
     if calib_inputs is not None:
@@ -301,12 +376,27 @@ def _apply_stage0_global_rotation(
                     }
                 )
     elif unit.kind == "decoder":
+        in_norm_key = next(
+            (k for k in out_weights if k.endswith(("input_layernorm.weight", ".ln_1.weight"))),
+            None,
+        )
+        post_norm_key = next(
+            (k for k in out_weights if k.endswith(("post_attention_layernorm.weight", ".ln_2.weight"))),
+            None,
+        )
+        in_norm = out_weights.get(in_norm_key) if in_norm_key is not None else None
+        post_norm = out_weights.get(post_norm_key) if post_norm_key is not None else None
+        folded_attn = False
+        folded_mlp = False
+
         for key, w in list(out_weights.items()):
             if w.ndim != 2:
                 continue
-            if key.endswith(_RESIDUAL_INPUT_SUFFIXES):
+            if key.endswith(_ATTN_RESIDUAL_INPUT_SUFFIXES):
                 _validate_block_size(bs, int(w.shape[1]))
-                out_weights[key] = _apply_block_matrix(w, bs, seed, dim=-1)
+                w_folded = _fold_rmsnorm_into_weight(w, in_norm)
+                out_weights[key] = _apply_block_matrix(w_folded, bs, seed, dim=-1)
+                folded_attn = folded_attn or (in_norm is not None)
                 fused.append(
                     {
                         "target": key,
@@ -316,6 +406,24 @@ def _apply_stage0_global_rotation(
                         "sign_seed": seed,
                         "scope": "stage0_global",
                         "role": "R1",
+                        "norm_folded": in_norm is not None,
+                    }
+                )
+            elif key.endswith(_MLP_RESIDUAL_INPUT_SUFFIXES):
+                _validate_block_size(bs, int(w.shape[1]))
+                w_folded = _fold_rmsnorm_into_weight(w, post_norm)
+                out_weights[key] = _apply_block_matrix(w_folded, bs, seed, dim=-1)
+                folded_mlp = folded_mlp or (post_norm is not None)
+                fused.append(
+                    {
+                        "target": key,
+                        "location": "input",
+                        "type": "hadamard",
+                        "block_size": bs,
+                        "sign_seed": seed,
+                        "scope": "stage0_global",
+                        "role": "R1",
+                        "norm_folded": post_norm is not None,
                     }
                 )
             elif key.endswith(_RESIDUAL_OUTPUT_SUFFIXES):
@@ -332,9 +440,56 @@ def _apply_stage0_global_rotation(
                         "role": "R1",
                     }
                 )
+                bias_key = f"{key[:-len('.weight')]}.bias"
+                if bias_key in out_weights and out_weights[bias_key].ndim == 1:
+                    _validate_block_size(bs, int(out_weights[bias_key].shape[0]))
+                    out_weights[bias_key] = _apply_block_matrix(out_weights[bias_key], bs, seed, dim=-1)
+                    fused.append(
+                        {
+                            "target": bias_key,
+                            "location": "output",
+                            "type": "hadamard",
+                            "block_size": bs,
+                            "sign_seed": seed,
+                            "scope": "stage0_global",
+                            "role": "R1",
+                        }
+                    )
+
+        if folded_attn and in_norm_key is not None:
+            out_weights[in_norm_key] = torch.ones_like(out_weights[in_norm_key])
+        if folded_mlp and post_norm_key is not None:
+            out_weights[post_norm_key] = torch.ones_like(out_weights[post_norm_key])
     elif unit.kind == "final_norm":
-        fused.append(
-            {
+        norm_key = next(
+            (k for k in out_weights if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight"))),
+            None,
+        )
+        lm_key = next((k for k in out_weights if k.endswith("lm_head.weight") and out_weights[k].ndim == 2), None)
+        norm_w = out_weights.get(norm_key) if norm_key is not None else None
+        if lm_key is not None:
+            w_lm = _fold_rmsnorm_into_weight(out_weights[lm_key], norm_w)
+            _validate_block_size(bs, int(w_lm.shape[1]))
+            out_weights[lm_key] = _apply_block_matrix(w_lm, bs, seed, dim=-1)
+            if norm_key is not None:
+                out_weights[norm_key] = torch.ones_like(out_weights[norm_key])
+            fused.append(
+                {
+                    "target": lm_key,
+                    "location": "input",
+                    "type": "hadamard",
+                    "block_size": bs,
+                    "sign_seed": seed,
+                    "scope": "stage0_global",
+                    "role": "R1",
+                    "norm_folded": norm_w is not None,
+                }
+            )
+        else:
+            is_unit_norm = norm_w is None or torch.allclose(
+                norm_w.to(torch.float32), torch.ones_like(norm_w, dtype=torch.float32), atol=1e-5
+            )
+            record: dict[str, Any] = {
                 "target": unit.name,
                 "location": "residual",
                 "type": "hadamard",
@@ -342,13 +497,24 @@ def _apply_stage0_global_rotation(
                 "sign_seed": seed,
                 "scope": "stage0_global",
                 "role": "R1",
+                "norm_folded": bool(is_unit_norm),
             }
-        )
+            if not is_unit_norm:
+                record["note"] = "lm_head.weight not co-present; non-unit final_norm left unfolded"
+            fused.append(record)
     else:
+        norm_key = next(
+            (k for k in out_weights if k.endswith((".norm.weight", "norm.weight", ".ln_f.weight"))),
+            None,
+        )
+        norm_w = out_weights.get(norm_key) if norm_key is not None else None
+        folded_any = False
         for key, w in list(out_weights.items()):
             if key.endswith(".weight") and w.ndim == 2:
                 _validate_block_size(bs, int(w.shape[1]))
-                out_weights[key] = _apply_block_matrix(w, bs, seed, dim=-1)
+                w_folded = _fold_rmsnorm_into_weight(w, norm_w)
+                out_weights[key] = _apply_block_matrix(w_folded, bs, seed, dim=-1)
+                folded_any = folded_any or (norm_w is not None)
                 fused.append(
                     {
                         "target": key,
@@ -358,13 +524,16 @@ def _apply_stage0_global_rotation(
                         "sign_seed": seed,
                         "scope": "stage0_global",
                         "role": "R1",
+                        "norm_folded": norm_w is not None,
                     }
                 )
+        if folded_any and norm_key is not None:
+            out_weights[norm_key] = torch.ones_like(out_weights[norm_key])
 
     return RotationResult(weights=out_weights, online_transforms=online, fused_records=fused)
 
 
-def _apply_linear_input_rotation(
+def _apply_nonfusable_input_rotation(
     key: str,
     target_name: str,
     out_weights: dict[str, torch.Tensor],
@@ -374,78 +543,115 @@ def _apply_linear_input_rotation(
     online: list[dict[str, Any]],
     role: str | None = None,
 ) -> None:
-    """Apply input-side rotation to a 2D linear weight and record fused/online metadata."""
+    """Apply a non-fusable local input rotation: rotate weight W @ R and pair with online x @ R."""
+    if cfg.mode == "offline_only":
+        raise ValueError(
+            f"Refusing offline_only for non-fusable unit_local rotation on {target_name!r}; "
+            "online input rotation is required to preserve mathematical equivalence"
+        )
+
     w = out_weights[key]
     in_features = int(w.shape[1])
     bs = _resolve_block_size(cfg.block_size, in_features)
     seed = _resolve_seed(cfg)
     extra = {"role": role} if role is not None else {}
 
-    if cfg.method == "spinquant" and calib_inputs is not None and calib_inputs.shape[-1] == in_features:
-        r_mat = optimize_block_spinquant(w, calib_inputs, bs, steps=cfg.steps, lr=cfg.lr)
-        if cfg.mode != "online_only":
-            out_weights[key] = (w.to(r_mat.dtype) @ r_mat).to(dtype=w.dtype)
-            fused.append({"target": key, "location": "input", "type": "orthogonal", "scope": cfg.scope, **extra})
-        if cfg.mode != "offline_only":
-            rot_key = f"{target_name}.input_rotation"
-            out_weights[rot_key] = r_mat
-            online.append(
-                {
-                    "target": target_name,
-                    "location": "input",
-                    "type": "orthogonal",
-                    "weight_key": rot_key,
-                    "scope": cfg.scope,
-                    **extra,
-                }
+    if cfg.method == "spinquant" and calib_inputs is not None:
+        if calib_inputs.shape[-1] != in_features:
+            raise ValueError(
+                f"SpinQuant input rotation for {key!r} requires calib_inputs last dim == {in_features}, "
+                f"got {calib_inputs.shape[-1]}"
             )
-        return
-
-    if cfg.mode != "online_only":
-        out_weights[key] = _apply_block_matrix(w, bs, seed, dim=-1)
-        fused.append(
-            {
-                "target": key,
-                "location": "input",
-                "type": "hadamard",
-                "block_size": bs,
-                "sign_seed": seed,
-                "scope": cfg.scope,
-                **extra,
-            }
-        )
-    if cfg.mode != "offline_only":
+        r_mat = optimize_block_spinquant(w, calib_inputs, bs, steps=cfg.steps, lr=cfg.lr)
+        out_weights[key] = (w.to(r_mat.dtype) @ r_mat).to(dtype=w.dtype)
+        fused.append({"target": key, "location": "input", "type": "orthogonal", "scope": cfg.scope, **extra})
+        rot_key = f"{target_name}.input_rotation"
+        out_weights[rot_key] = r_mat
         online.append(
             {
                 "target": target_name,
                 "location": "input",
-                "type": "hadamard",
-                "block_size": bs,
-                "sign_seed": seed,
+                "type": "orthogonal",
+                "weight_key": rot_key,
                 "scope": cfg.scope,
                 **extra,
             }
         )
+        return
+
+    out_weights[key] = _apply_block_matrix(w, bs, seed, dim=-1)
+    fused.append(
+        {
+            "target": key,
+            "location": "input",
+            "type": "hadamard",
+            "block_size": bs,
+            "sign_seed": seed,
+            "scope": cfg.scope,
+            **extra,
+        }
+    )
+    online.append(
+        {
+            "target": target_name,
+            "location": "input",
+            "type": "hadamard",
+            "block_size": bs,
+            "sign_seed": seed,
+            "scope": cfg.scope,
+            **extra,
+        }
+    )
+
+
+def _compute_down_proj_calib(
+    down_key: str,
+    w_down: torch.Tensor,
+    weights: dict[str, torch.Tensor],
+    calib_inputs: torch.Tensor | None,
+) -> torch.Tensor | None:
+    if calib_inputs is None:
+        return None
+    inter_dim = int(w_down.shape[1])
+    if calib_inputs.shape[-1] == inter_dim:
+        return calib_inputs
+
+    prefix = down_key[: -len("down_proj.weight")]
+    gate_w = weights.get(f"{prefix}gate_proj.weight")
+    up_w = weights.get(f"{prefix}up_proj.weight")
+    x_flat = calib_inputs.reshape(-1, calib_inputs.shape[-1]).to(dtype=torch.float32)
+
+    if gate_w is not None and up_w is not None and gate_w.shape[1] == x_flat.shape[-1]:
+        g = x_flat @ gate_w.to(device=x_flat.device, dtype=torch.float32).T
+        u = x_flat @ up_w.to(device=x_flat.device, dtype=torch.float32).T
+        return (F.silu(g) * u).to(dtype=calib_inputs.dtype)
+    if gate_w is not None and gate_w.shape[1] == x_flat.shape[-1]:
+        return F.silu(x_flat @ gate_w.to(device=x_flat.device, dtype=torch.float32).T).to(dtype=calib_inputs.dtype)
+    if up_w is not None and up_w.shape[1] == x_flat.shape[-1]:
+        return F.silu(x_flat @ up_w.to(device=x_flat.device, dtype=torch.float32).T).to(dtype=calib_inputs.dtype)
+
+    raise ValueError(
+        f"SpinQuant R4 for {down_key!r} requires calib_inputs dim={inter_dim} or matching gate_proj/up_proj "
+        f"weights, got calib_inputs dim={calib_inputs.shape[-1]}"
+    )
 
 
 def _apply_decoder_local_rotation(
     out_weights: dict[str, torch.Tensor],
     calib_inputs: torch.Tensor | None,
     cfg: TransformConfig,
+    head_dim: int | None = None,
 ) -> RotationResult:
     seed = _resolve_seed(cfg)
     fused: list[dict[str, Any]] = []
     online: list[dict[str, Any]] = []
 
-    if calib_inputs is not None and cfg.block_size is not None:
-        _validate_block_size(cfg.block_size, int(calib_inputs.shape[-1]))
-
-    # R2: orthogonal head rotation between v_proj output and o_proj input
+    # R2: head-wise orthogonal rotation between v_proj output and o_proj input (bounded to head_dim)
     v_key = next((k for k in out_weights if k.endswith("v_proj.weight") and out_weights[k].ndim == 2), None)
     o_key = next((k for k in out_weights if k.endswith("o_proj.weight") and out_weights[k].ndim == 2), None)
     if v_key is not None and o_key is not None:
         w_v, w_o = out_weights[v_key], out_weights[o_key]
-        bs_r2 = _resolve_block_size(cfg.block_size, int(w_v.shape[0]))
+        bs_r2 = _resolve_head_block_size(cfg.block_size, head_dim, int(w_v.shape[0]))
         _validate_block_size(bs_r2, int(w_o.shape[1]))
         if cfg.mode != "online_only":
             out_weights[v_key] = _apply_block_matrix(w_v, bs_r2, seed, dim=0, transpose=True)
@@ -462,7 +668,33 @@ def _apply_decoder_local_rotation(
                         "role": "R2",
                     }
                 )
+            v_bias_key = f"{v_key[:-len('.weight')]}.bias"
+            if v_bias_key in out_weights and out_weights[v_bias_key].ndim == 1:
+                _validate_block_size(bs_r2, int(out_weights[v_bias_key].shape[0]))
+                out_weights[v_bias_key] = _apply_block_matrix(out_weights[v_bias_key], bs_r2, seed, dim=-1)
+                fused.append(
+                    {
+                        "target": v_bias_key,
+                        "location": "output",
+                        "type": "hadamard",
+                        "block_size": bs_r2,
+                        "sign_seed": seed,
+                        "scope": "unit_local",
+                        "role": "R2",
+                    }
+                )
         else:
+            online.append(
+                {
+                    "target": v_key[: -len(".weight")],
+                    "location": "output",
+                    "type": "hadamard",
+                    "block_size": bs_r2,
+                    "sign_seed": seed,
+                    "scope": "unit_local",
+                    "role": "R2",
+                }
+            )
             online.append(
                 {
                     "target": o_key[: -len(".weight")],
@@ -475,14 +707,45 @@ def _apply_decoder_local_rotation(
                 }
             )
 
-    # R4: online input rotation on down_proj (dense + shared/routed experts)
+    # R3: online post-RoPE Q/K head-wise Hadamard rotation (bounded to head_dim)
+    q_key = next((k for k in out_weights if k.endswith("q_proj.weight") and out_weights[k].ndim == 2), None)
+    k_key = next((k for k in out_weights if k.endswith("k_proj.weight") and out_weights[k].ndim == 2), None)
+    if cfg.method in ("hadamard", "quarot") and q_key is not None and k_key is not None:
+        if cfg.mode == "offline_only":
+            raise ValueError(
+                "Refusing offline_only for non-fusable R3 post-RoPE Q/K rotation; "
+                "online post_rope_qk transform is required"
+            )
+        w_q, w_k = out_weights[q_key], out_weights[k_key]
+        effective_head_dim = head_dim if head_dim is not None else math.gcd(int(w_q.shape[0]), int(w_k.shape[0]))
+        bs_r3 = _resolve_head_block_size(cfg.block_size, effective_head_dim, int(w_q.shape[0]))
+        _validate_block_size(bs_r3, int(w_k.shape[0]))
+        attn_target = q_key.rsplit(".", 2)[0] if "." in q_key else q_key[: -len(".weight")]
+        online.append(
+            {
+                "target": attn_target,
+                "location": "post_rope_qk",
+                "type": "hadamard",
+                "block_size": bs_r3,
+                "sign_seed": seed,
+                "scope": "unit_local",
+                "role": "R3",
+            }
+        )
+
+    # R4: non-fusable online input rotation on down_proj (dense + shared/routed experts)
     down_keys = [k for k in out_weights if k.endswith("down_proj.weight") and out_weights[k].ndim == 2]
     for key in down_keys:
-        _apply_linear_input_rotation(
+        down_calib = (
+            _compute_down_proj_calib(key, out_weights[key], out_weights, calib_inputs)
+            if cfg.method == "spinquant"
+            else calib_inputs
+        )
+        _apply_nonfusable_input_rotation(
             key=key,
             target_name=key[: -len(".weight")],
             out_weights=out_weights,
-            calib_inputs=calib_inputs,
+            calib_inputs=down_calib,
             cfg=cfg,
             fused=fused,
             online=online,
@@ -497,25 +760,27 @@ def apply_unit_rotation(
     weights: dict[str, torch.Tensor],
     calib_inputs: torch.Tensor | None,
     cfg: TransformConfig,
+    head_dim: int | None = None,
 ) -> RotationResult:
-    """Apply Stage-0 global R1 or unit-local R2/R4/lm_head rotation with tied-weight safety."""
+    """Apply Stage-0 global R1 or unit-local R2/R3/R4/lm_head rotation with tied-weight safety."""
     if cfg.block_size is not None:
         _validate_block_size(cfg.block_size)
 
     out_weights = dict(weights)
 
-    if unit.tied_to is not None:
-        return _apply_tied_unit_rotation(unit, out_weights, calib_inputs, cfg)
-
     if cfg.scope == "stage0_global":
         return _apply_stage0_global_rotation(unit, out_weights, calib_inputs, cfg)
 
+    if unit.tied_to is not None:
+        return _apply_tied_unit_rotation(unit, out_weights, calib_inputs, cfg)
+
     if unit.kind == "decoder":
         has_decoder_projs = any(
-            k.endswith(("v_proj.weight", "o_proj.weight", "down_proj.weight")) for k in out_weights
+            k.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "down_proj.weight"))
+            for k in out_weights
         )
         if has_decoder_projs:
-            return _apply_decoder_local_rotation(out_weights, calib_inputs, cfg)
+            return _apply_decoder_local_rotation(out_weights, calib_inputs, cfg, head_dim=head_dim)
 
     # Untied lm_head or generic local linear unit
     fused: list[dict[str, Any]] = []
@@ -527,7 +792,7 @@ def apply_unit_rotation(
     linear_keys = [k for k, w in out_weights.items() if k.endswith(".weight") and w.ndim == 2]
     for key in linear_keys:
         target_name = unit.name if unit.kind == "lm_head" else key[: -len(".weight")]
-        _apply_linear_input_rotation(
+        _apply_nonfusable_input_rotation(
             key=key,
             target_name=target_name,
             out_weights=out_weights,
