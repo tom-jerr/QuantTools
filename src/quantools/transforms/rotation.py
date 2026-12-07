@@ -128,11 +128,16 @@ def _apply_block_matrix(
     raise ValueError(f"Unsupported rotation axis dim={dim} for shape={tuple(tensor.shape)}")
 
 
-def apply_block_hadamard(x: torch.Tensor, block_size: int, seed: int | None = None) -> torch.Tensor:
-    """Apply block-diagonal orthonormal Hadamard transform along the last dimension of x."""
+def apply_block_hadamard(
+    x: torch.Tensor,
+    block_size: int,
+    seed: int | None = None,
+    inverse: bool = False,
+) -> torch.Tensor:
+    """Apply block-diagonal orthonormal Hadamard transform (or its transpose when inverse=True) along last dim."""
     if x.ndim < 1:
         raise ValueError(f"Expected tensor with at least 1 dimension, got shape {tuple(x.shape)}")
-    return _apply_block_matrix(x, block_size=block_size, seed=seed, dim=-1, transpose=False)
+    return _apply_block_matrix(x, block_size=block_size, seed=seed, dim=-1, transpose=inverse)
 
 
 def _ste_sym_fake_quant(z: torch.Tensor, qmax: float) -> torch.Tensor:
@@ -691,6 +696,7 @@ def _apply_decoder_local_rotation(
                     "type": "hadamard",
                     "block_size": bs_r2,
                     "sign_seed": seed,
+                    "inverse": False,
                     "scope": "unit_local",
                     "role": "R2",
                 }
@@ -702,12 +708,13 @@ def _apply_decoder_local_rotation(
                     "type": "hadamard",
                     "block_size": bs_r2,
                     "sign_seed": seed,
+                    "inverse": True,
                     "scope": "unit_local",
                     "role": "R2",
                 }
             )
 
-    # R3: online post-RoPE Q/K head-wise Hadamard rotation (bounded to head_dim)
+    # R3: online post-RoPE Q/K head-wise Hadamard rotation (bounded to head_dim when provided, else capped at 128)
     q_key = next((k for k in out_weights if k.endswith("q_proj.weight") and out_weights[k].ndim == 2), None)
     k_key = next((k for k in out_weights if k.endswith("k_proj.weight") and out_weights[k].ndim == 2), None)
     if cfg.method in ("hadamard", "quarot") and q_key is not None and k_key is not None:
@@ -717,8 +724,12 @@ def _apply_decoder_local_rotation(
                 "online post_rope_qk transform is required"
             )
         w_q, w_k = out_weights[q_key], out_weights[k_key]
-        effective_head_dim = head_dim if head_dim is not None else math.gcd(int(w_q.shape[0]), int(w_k.shape[0]))
-        bs_r3 = _resolve_head_block_size(cfg.block_size, effective_head_dim, int(w_q.shape[0]))
+        if head_dim is not None:
+            bs_r3 = _resolve_head_block_size(cfg.block_size, head_dim, int(w_q.shape[0]))
+        else:
+            gcd_qk = math.gcd(int(w_q.shape[0]), int(w_k.shape[0]))
+            bs_r3 = _resolve_block_size(cfg.block_size, gcd_qk)
+            _validate_block_size(bs_r3, int(w_q.shape[0]))
         _validate_block_size(bs_r3, int(w_k.shape[0]))
         attn_target = q_key.rsplit(".", 2)[0] if "." in q_key else q_key[: -len(".weight")]
         online.append(

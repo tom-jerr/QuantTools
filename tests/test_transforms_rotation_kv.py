@@ -636,7 +636,7 @@ def test_r2_r3_gqa_head_dim_and_r4_spinquant_and_mode_equivalence() -> None:
     x_lm_on = apply_block_hadamard(x, block_size=32, seed=res_lm_on.online_transforms[0]["sign_seed"])
     assert torch.allclose(x_lm_on @ res_lm_on.weights["lm_head.weight"].T, x @ lm_w.T, atol=1e-4)
 
-    # R2 online_only keeps v_proj/o_proj weights untouched and emits paired output+input online descriptors
+    # R2 online_only keeps v_proj/o_proj weights untouched and emits paired output(inverse=False)+input(inverse=True)
     r2_only_weights = {
         "model.layers.0.self_attn.v_proj.weight": dec_weights["model.layers.0.self_attn.v_proj.weight"],
         "model.layers.0.self_attn.o_proj.weight": dec_weights["model.layers.0.self_attn.o_proj.weight"],
@@ -645,7 +645,7 @@ def test_r2_r3_gqa_head_dim_and_r4_spinquant_and_mode_equivalence() -> None:
         dec_unit,
         r2_only_weights,
         calib_inputs=None,
-        cfg=TransformConfig(method="hadamard", scope="unit_local", block_size=32, mode="online_only"),
+        cfg=TransformConfig(method="quarot", scope="unit_local", block_size=32, mode="online_only"),
         head_dim=head_dim,
     )
     assert torch.equal(
@@ -656,5 +656,38 @@ def test_r2_r3_gqa_head_dim_and_r4_spinquant_and_mode_equivalence() -> None:
         res_r2_on.weights["model.layers.0.self_attn.o_proj.weight"],
         r2_only_weights["model.layers.0.self_attn.o_proj.weight"],
     )
-    locs = {t["location"] for t in res_r2_on.online_transforms if t.get("role") == "R2"}
-    assert locs == {"output", "input"}
+    r2_by_loc = {t["location"]: t for t in res_r2_on.online_transforms if t.get("role") == "R2"}
+    assert set(r2_by_loc) == {"output", "input"}
+    assert r2_by_loc["output"]["inverse"] is False
+    assert r2_by_loc["input"]["inverse"] is True
+
+    # Seeded QuaRot R2 online roundtrip equivalence: H @ H.T == I (while H @ H != I)
+    v_test = torch.randn(4, kv_dim, generator=gen)
+    v_out = apply_block_hadamard(
+        v_test,
+        block_size=r2_by_loc["output"]["block_size"],
+        seed=r2_by_loc["output"]["sign_seed"],
+        inverse=r2_by_loc["output"]["inverse"],
+    )
+    v_restored = apply_block_hadamard(
+        v_out,
+        block_size=r2_by_loc["input"]["block_size"],
+        seed=r2_by_loc["input"]["sign_seed"],
+        inverse=r2_by_loc["input"]["inverse"],
+    )
+    assert torch.allclose(v_restored, v_test, atol=1e-4)
+
+    # Fix Round 2 #1: R3 caps default block_size <= 128 when head_dim=None and cfg.block_size=None
+    large_qk = {
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(512, 512, generator=gen) * 0.05,
+        "model.layers.0.self_attn.k_proj.weight": torch.randn(512, 512, generator=gen) * 0.05,
+    }
+    res_r3_large = apply_unit_rotation(
+        dec_unit,
+        large_qk,
+        calib_inputs=None,
+        cfg=TransformConfig(method="quarot", scope="unit_local", block_size=None),
+        head_dim=None,
+    )
+    r3_large = next(t for t in res_r3_large.online_transforms if t.get("role") == "R3")
+    assert r3_large["block_size"] <= 128
