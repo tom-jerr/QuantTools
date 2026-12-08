@@ -102,40 +102,57 @@ def compute_kl_and_ppl(
     logits_q: torch.Tensor,
     target_ids: torch.Tensor | None = None,
     eps: float = 1e-8,
+    chunk_size: int = 128,
 ) -> dict[str, float]:
     """Compute exact token-averaged KL(P_fp || P_q) and perplexity delta without overflow/NaN."""
     del eps
     if logits_fp.numel() == 0:
         return {"kl_div": 0.0, "ppl_fp": 1.0, "ppl_q": 1.0, "ppl_delta": 0.0}
 
-    l_fp = logits_fp.detach().to(torch.float32)
-    l_q = logits_q.detach().to(device=l_fp.device, dtype=torch.float32)
-    vocab = int(l_fp.shape[-1])
-    l_fp_2d = l_fp.reshape(-1, vocab)
-    l_q_2d = l_q.reshape(-1, vocab)
+    vocab = int(logits_fp.shape[-1])
+    l_fp_2d = logits_fp.detach().reshape(-1, vocab)
+    l_q_2d = logits_q.detach().reshape(-1, vocab)
+    n_tok = int(l_fp_2d.shape[0])
 
-    log_p_fp = F.log_softmax(l_fp_2d, dim=-1)
-    log_p_q = F.log_softmax(l_q_2d, dim=-1)
-    p_fp = log_p_fp.exp()
-    kl_terms = torch.where(p_fp > 0.0, p_fp * (log_p_fp - log_p_q), torch.zeros_like(p_fp))
-    kl_div = max(0.0, float(kl_terms.sum(dim=-1).mean().item()))
+    kl_sum = 0.0
+    for start in range(0, n_tok, chunk_size):
+        end = min(start + chunk_size, n_tok)
+        fp_c = l_fp_2d[start:end].to(torch.float32)
+        q_c = l_q_2d[start:end].to(device=fp_c.device, dtype=torch.float32)
+        log_p_fp = F.log_softmax(fp_c, dim=-1)
+        log_p_q = F.log_softmax(q_c, dim=-1)
+        p_fp = log_p_fp.exp()
+        kl_terms = torch.where(p_fp > 0.0, p_fp * (log_p_fp - log_p_q), torch.zeros_like(p_fp))
+        kl_sum += float(kl_terms.sum().item())
+    kl_div = max(0.0, kl_sum / max(n_tok, 1))
 
     if target_ids is None:
         l_fp_ce, l_q_ce = l_fp_2d, l_q_2d
-        t_flat = l_fp_2d.argmax(dim=-1)
+        t_flat = None
     else:
-        t = target_ids.detach().to(device=l_fp.device, dtype=torch.long)
-        if l_fp.ndim == 3 and t.ndim == 2 and t.shape[1] == l_fp.shape[1] - 1:
-            l_fp_ce = l_fp[:, :-1, :].reshape(-1, vocab)
-            l_q_ce = l_q[:, :-1, :].reshape(-1, vocab)
+        t = target_ids.detach().to(dtype=torch.long)
+        if logits_fp.ndim == 3 and t.ndim == 2 and t.shape[1] == logits_fp.shape[1] - 1:
+            l_fp_ce = logits_fp[:, :-1, :].detach().reshape(-1, vocab)
+            l_q_ce = logits_q[:, :-1, :].detach().reshape(-1, vocab)
         else:
             l_fp_ce, l_q_ce = l_fp_2d, l_q_2d
         t_flat = t.reshape(-1)
         if (t_flat < 0).any() or (t_flat >= vocab).any():
             t_flat = t_flat.remainder(vocab)
 
-    ce_fp = float(F.cross_entropy(l_fp_ce, t_flat, reduction="mean").item())
-    ce_q = float(F.cross_entropy(l_q_ce, t_flat, reduction="mean").item())
+    n_ce = int(l_fp_ce.shape[0])
+    ce_fp_sum = 0.0
+    ce_q_sum = 0.0
+    for start in range(0, n_ce, chunk_size):
+        end = min(start + chunk_size, n_ce)
+        fp_c = l_fp_ce[start:end].to(torch.float32)
+        q_c = l_q_ce[start:end].to(device=fp_c.device, dtype=torch.float32)
+        tgt_c = fp_c.argmax(dim=-1) if t_flat is None else t_flat[start:end].to(device=fp_c.device)
+        ce_fp_sum += float(F.cross_entropy(fp_c, tgt_c, reduction="sum").item())
+        ce_q_sum += float(F.cross_entropy(q_c, tgt_c, reduction="sum").item())
+
+    ce_fp = ce_fp_sum / max(n_ce, 1)
+    ce_q = ce_q_sum / max(n_ce, 1)
     ppl_fp = math.exp(min(ce_fp, 40.0))
     ppl_q = math.exp(min(ce_q, 40.0))
     return {

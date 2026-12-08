@@ -488,7 +488,8 @@ def _validate_recipe_against_topology(
                                 f"Stage-0 global R1 cannot combine with preserve_source on quantized input "
                                 f"{ref.key!r} ({ref.source_format}); use ignore_mode: upcast_bf16"
                             )
-                if topo.tie_word_embeddings and loader is not None:
+                has_tied_lm_head = any(u.kind == "lm_head" and u.tied_to is not None for u in topo.units)
+                if has_tied_lm_head and loader is not None:
                     fn_unit = next((u for u in topo.units if u.kind == "final_norm"), None)
                     if fn_unit is not None:
                         fn_w = loader.load_unit_tensors(fn_unit, decode=True)
@@ -848,7 +849,8 @@ def _prescatter_rank0_lm_context(
         return
 
     need_tied = lm_unit.tied_to is not None
-    need_fn = need_norm and not topo.tie_word_embeddings
+    has_tied_lm_head = any(u.kind == "lm_head" and u.tied_to is not None for u in topo.units)
+    need_fn = need_norm and not has_tied_lm_head
     if not need_tied and not need_fn:
         return
 
@@ -873,6 +875,7 @@ def _prescatter_rank0_lm_context(
 
 
 def _topo_fwd_kwargs(topo: ModelTopology) -> dict[str, Any]:
+    has_tied_lm_head = any(u.kind == "lm_head" and u.tied_to is not None for u in topo.units)
     return {
         "num_attention_heads": topo.num_attention_heads,
         "kv_lora_rank": topo.kv_lora_rank,
@@ -880,7 +883,9 @@ def _topo_fwd_kwargs(topo: ModelTopology) -> dict[str, Any]:
         "qk_rope_head_dim": topo.qk_rope_head_dim,
         "v_head_dim": topo.v_head_dim,
         "num_experts_per_tok": topo.num_experts_per_tok,
-        "fold_final_norm": (not topo.tie_word_embeddings),
+        "fold_final_norm": (not has_tied_lm_head),
+        "rope_theta": topo.rope_theta,
+        "rms_norm_eps": topo.rms_norm_eps,
     }
 
 
@@ -1098,7 +1103,7 @@ def _run_quantize_pipeline(
                     recipe.stage0_transform,
                     head_dim=topo.head_dim,
                     final_norm_weight=fn_w,
-                    fold_final_norm=(not topo.tie_word_embeddings),
+                    fold_final_norm=(not any(u.kind == "lm_head" and u.tied_to is not None for u in topo.units)),
                 )
                 work_weights = s0_res.weights
                 s0_online = s0_res.online_transforms

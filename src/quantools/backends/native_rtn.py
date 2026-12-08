@@ -439,6 +439,56 @@ def _apply_rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float = 1e
     return normed
 
 
+def apply_qk_norm_and_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    *,
+    head_dim: int,
+    q_norm_w: torch.Tensor | None = None,
+    k_norm_w: torch.Tensor | None = None,
+    rope_theta: float | None = None,
+    rms_norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply optional per-head QK-Norm (e.g., Qwen3) and NeoX RoPE in float32."""
+    orig_q_shape = q.shape
+    orig_k_shape = k.shape
+    q_dim, k_dim = int(q.shape[-1]), int(k.shape[-1])
+    if head_dim <= 0 or q_dim % head_dim != 0 or k_dim % head_dim != 0:
+        return q, k
+
+    q_4d = q.to(torch.float32).reshape(*q.shape[:-1], q_dim // head_dim, head_dim)
+    k_4d = k.to(torch.float32).reshape(*k.shape[:-1], k_dim // head_dim, head_dim)
+
+    if q_norm_w is not None and int(q_norm_w.numel()) == head_dim:
+        q_4d = _apply_rmsnorm(q_4d, q_norm_w, eps=rms_norm_eps)
+    if k_norm_w is not None and int(k_norm_w.numel()) == head_dim:
+        k_4d = _apply_rmsnorm(k_4d, k_norm_w, eps=rms_norm_eps)
+
+    if rope_theta is not None and rope_theta > 0 and head_dim % 2 == 0:
+        seq_len = int(q_4d.shape[-3]) if q_4d.ndim >= 3 else 1
+        inv_freq = 1.0 / (
+            float(rope_theta)
+            ** (torch.arange(0, head_dim, 2, device=q_4d.device, dtype=torch.float32) / float(head_dim))
+        )
+        pos = torch.arange(seq_len, device=q_4d.device, dtype=torch.float32)
+        freqs = torch.outer(pos, inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos().unsqueeze(-2)  # (S, 1, D)
+        sin = emb.sin().unsqueeze(-2)
+        while cos.ndim < q_4d.ndim:
+            cos = cos.unsqueeze(0)
+            sin = sin.unsqueeze(0)
+
+        def _rotate_half(t: torch.Tensor) -> torch.Tensor:
+            half = t.shape[-1] // 2
+            return torch.cat((-t[..., half:], t[..., :half]), dim=-1)
+
+        q_4d = q_4d * cos + _rotate_half(q_4d) * sin
+        k_4d = k_4d * cos + _rotate_half(k_4d) * sin
+
+    return q_4d.reshape(orig_q_shape), k_4d.reshape(orig_k_shape)
+
+
 def _find_key_ending(weights: Mapping[str, torch.Tensor], suffixes: tuple[str, ...]) -> str | None:
     for suffix in suffixes:
         for key in weights:
@@ -544,6 +594,8 @@ def compute_decoder_stage_activations(
     qk_nope_head_dim: int | None = None,
     qk_rope_head_dim: int | None = None,
     v_head_dim: int | None = None,
+    rope_theta: float | None = None,
+    rms_norm_eps: float = 1e-6,
 ) -> dict[str, torch.Tensor | None]:
     """Compute per-stage decoder activations (input_layernorm -> MLA/GQA attention -> post_attention_layernorm)."""
     if hidden_states.ndim == 1:
@@ -643,6 +695,17 @@ def compute_decoder_stage_activations(
         num_q_heads = max(1, q_dim // eff_hd)
         eff_kv_heads = max(1, k_dim // eff_hd)
         v_hd = max(1, v_dim // eff_kv_heads)
+        q_norm_k = _find_key_ending(weights, ("self_attn.q_norm.weight", "q_norm.weight"))
+        k_norm_k = _find_key_ending(weights, ("self_attn.k_norm.weight", "k_norm.weight"))
+        q_out, k_out = apply_qk_norm_and_rope(
+            q_out,
+            k_out,
+            head_dim=eff_hd,
+            q_norm_w=weights.get(q_norm_k) if q_norm_k is not None else None,
+            k_norm_w=weights.get(k_norm_k) if k_norm_k is not None else None,
+            rope_theta=rope_theta,
+            rms_norm_eps=rms_norm_eps,
+        )
         if (
             num_q_heads * eff_hd == q_dim
             and eff_kv_heads * eff_hd == k_dim

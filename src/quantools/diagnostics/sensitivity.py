@@ -15,6 +15,7 @@ from quantools.backends.native_rtn import (
     _apply_rmsnorm,
     _compute_mla_sdpa,
     _infer_mla_kv_rank,
+    apply_qk_norm_and_rope,
     fake_quantize_tensor,
     maybe_apply_unit_rotation,
     quantize_tensor_with_params,
@@ -350,6 +351,8 @@ def _run_unit_forward(
     num_experts_per_tok: int = 2,
     final_norm_weight: torch.Tensor | None = None,
     fold_final_norm: bool = False,
+    rope_theta: float | None = None,
+    rms_norm_eps: float = 1e-6,
 ) -> tuple[ActivationBatch, UnitMetrics | None]:
     x_in = batch.hidden_states
     device = x_in.device
@@ -564,12 +567,40 @@ def _run_unit_forward(
                     )
             return out_t
 
+        q_norm_k = _find_key_ending(work_weights, ("self_attn.q_norm.weight", "q_norm.weight"))
+        k_norm_k = _find_key_ending(work_weights, ("self_attn.k_norm.weight", "k_norm.weight"))
+        q_norm_w = work_weights.get(q_norm_k) if q_norm_k else None
+        k_norm_w = work_weights.get(k_norm_k) if k_norm_k else None
+
         do_q = collect_metrics or run_quantized
         need_fp_path = collect_metrics or not run_quantized
         if q_key and k_key and v_key and o_key:
             q_fp, q_q, _ = _record_linear("q_proj", q_key, h_attn_in, h_attn_in, compute_q=do_q)
             k_fp, k_q, _ = _record_linear("k_proj", k_key, h_attn_in, h_attn_in, compute_q=do_q)
             v_fp, v_q, v_fp_ref = _record_linear("v_proj", v_key, h_attn_in, h_attn_in, compute_q=do_q)
+
+            if need_fp_path:
+                q_fp, k_fp = apply_qk_norm_and_rope(
+                    q_fp,
+                    k_fp,
+                    head_dim=head_dim,
+                    q_norm_w=q_norm_w,
+                    k_norm_w=k_norm_w,
+                    rope_theta=rope_theta,
+                    rms_norm_eps=rms_norm_eps,
+                )
+            if do_q:
+                q_q, k_q = apply_qk_norm_and_rope(
+                    q_q,
+                    k_q,
+                    head_dim=head_dim,
+                    q_norm_w=q_norm_w,
+                    k_norm_w=k_norm_w,
+                    rope_theta=rope_theta,
+                    rms_norm_eps=rms_norm_eps,
+                )
+            else:
+                q_q, k_q = q_fp, k_fp
 
             q_q_attn = _apply_r3(q_q) if (do_q and r3_transforms) else q_q
             k_q_post = _apply_r3(k_q) if (do_q and r3_transforms) else k_q
@@ -1064,6 +1095,7 @@ def run_sensitivity_diagnosis(
                     for k, v in recvd.items():
                         final_norm_cache[k] = v.detach().cpu()
 
+    has_tied_lm_head = any(u.kind == "lm_head" and u.tied_to is not None for u in topo.units)
     topo_fwd_kwargs = {
         "num_attention_heads": topo.num_attention_heads,
         "kv_lora_rank": topo.kv_lora_rank,
@@ -1071,7 +1103,9 @@ def run_sensitivity_diagnosis(
         "qk_rope_head_dim": topo.qk_rope_head_dim,
         "v_head_dim": topo.v_head_dim,
         "num_experts_per_tok": topo.num_experts_per_tok,
-        "fold_final_norm": (not topo.tie_word_embeddings),
+        "fold_final_norm": (not has_tied_lm_head),
+        "rope_theta": topo.rope_theta,
+        "rms_norm_eps": topo.rms_norm_eps,
     }
 
     def _stage1a_fn(

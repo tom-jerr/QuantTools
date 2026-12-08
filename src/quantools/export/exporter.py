@@ -323,6 +323,24 @@ class ShardExporter:
         )
 
         out_config = copy.deepcopy(self.source_config)
+        lm_head_independent = any(
+            k.startswith("lm_head.") for k in weight_map
+        ) and (
+            any(
+                any(t == "lm_head" or t.startswith("lm_head.") for t in g.get("targets", []))
+                for g in merged_groups.values()
+            )
+            or any(
+                tr.get("target") == "lm_head" or str(tr.get("target", "")).startswith("lm_head.")
+                for tr in merged_online_transforms
+            )
+            or any(
+                rec.get("unit") == "lm_head" or rec.get("role") == "R1"
+                for rec in merged_fused_records
+            )
+        )
+        if lm_head_independent and out_config.get("tie_word_embeddings"):
+            out_config["tie_word_embeddings"] = False
         out_config["quantization_config"] = {
             "quant_method": "compressed-tensors",
             "config_groups": merged_groups,

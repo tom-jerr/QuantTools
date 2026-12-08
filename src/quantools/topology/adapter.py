@@ -40,6 +40,8 @@ class ModelTopology:
     qk_rope_head_dim: int | None = None
     v_head_dim: int | None = None
     num_experts_per_tok: int = 2
+    rope_theta: float | None = None
+    rms_norm_eps: float = 1e-6
 
 
 def _read_key_shard_map(model_dir: Path) -> dict[str, str]:
@@ -172,6 +174,8 @@ def parse_topology(model_dir: Path, passthrough_mtp: Literal["copy", "drop"] = "
     else:
         head_dim = hidden_size // max(num_heads, 1)
     tie_word_embeddings = bool(config.get("tie_word_embeddings", False))
+    rope_theta = float(config["rope_theta"]) if config.get("rope_theta") is not None else None
+    rms_norm_eps = float(config.get("rms_norm_eps", 1e-6))
     model_type = str(config.get("model_type", "unknown"))
 
     primary_keys = [k for k in key_map if not k.endswith(_AUX_SUFFIXES)]
@@ -259,4 +263,6 @@ def parse_topology(model_dir: Path, passthrough_mtp: Literal["copy", "drop"] = "
         qk_rope_head_dim=qk_rope_head_dim,
         v_head_dim=v_head_dim,
         num_experts_per_tok=num_experts_per_tok,
+        rope_theta=rope_theta,
+        rms_norm_eps=rms_norm_eps,
     )
