@@ -15,7 +15,14 @@ from quantools.diagnostics.policy import (
     generate_adaptive_recipe,
 )
 from quantools.diagnostics.sensitivity import DiagnosticReport, run_sensitivity_diagnosis
-from quantools.diagnostics.visualizer import render_diagnostic_charts
+
+
+def __getattr__(name: str):
+    if name == "render_diagnostic_charts":
+        from quantools.diagnostics.visualizer import render_diagnostic_charts
+
+        return render_diagnostic_charts
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "AnomalyDecision",

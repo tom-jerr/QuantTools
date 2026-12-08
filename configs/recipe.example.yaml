@@ -1,0 +1,73 @@
+# Example QuanTools PTQ recipe (W8A8 GPTQ + QuaRot R1-R4 + INT8 Block KV Cache)
+# Run with: quantools quantize --recipe configs/recipe.example.yaml
+
+version: 1
+model_path: /path/to/your/model
+output_dir: ./runs/exp_w8a8_quarot_kv8/output
+storage: rank0_scatter_gather   # rank0_scatter_gather | shared_posix
+forward_mode: layer_stream        # layer_stream | pp
+passthrough_mtp: copy             # copy | drop
+ignore_mode: preserve_source      # preserve_source | upcast_bf16
+error_propagation: true
+calib_data: ./runs/calib/chat_agent_mix_512x1024.pt
+calib_samples: 128
+
+stage0_transform:
+  type: rotation
+  method: quarot
+  scope: stage0_global
+  block_size: 1024
+  mode: auto_fuse_or_online
+  seed: 0
+
+defaults:
+  backend: native_gptq
+  algorithm: gptq
+  w_bits: 8
+  w_type: int
+  w_symmetric: true
+  w_strategy: channel
+  a_bits: 8
+  a_type: int
+  a_symmetric: true
+  a_dynamic: true
+  a_strategy: token
+  extra:
+    dampening_frac: 0.01
+    block_size: 128
+    actorder: true
+    mse_clip: true
+    mse_min_shrink: 0.75
+    mse_grid_steps: 21
+    hessian_batch_size: 4
+
+kv_cache:
+  bits: 8
+  type: int
+  symmetric: true
+  dynamic: true
+  strategy: block
+  block_shape: [16, 64]
+  hook_point: post_rope
+  observer: percentile
+  percentile: 99.9
+
+overrides:
+  - pattern: model.embed_tokens
+    reason: Keep embedding lookup table in BF16 with Stage-0 R1 fused
+    scheme:
+      ignore: true
+  - pattern: model.layers.*
+    reason: QuaRot R2+R3+R4 + W8A8 GPTQ + INT8 block KV cache
+    transform:
+      type: rotation
+      method: quarot
+      scope: unit_local
+      block_size: 128
+      mode: auto_fuse_or_online
+      seed: 0
+
+eval_gate:
+  max_drop: 0.015
+  top_n_patch: 4
+  max_fallback_rounds: 3

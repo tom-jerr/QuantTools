@@ -30,7 +30,6 @@ from quantools.diagnostics.policy import (
     generate_adaptive_recipe,
 )
 from quantools.diagnostics.sensitivity import DiagnosticReport, _run_unit_forward, run_sensitivity_diagnosis
-from quantools.diagnostics.visualizer import render_diagnostic_charts
 from quantools.distributed import ActivationCache, LayerStreamingEngine, init_dist_context, partition_layers
 from quantools.distributed.engine import _recv_tensor_dict, _send_tensor_dict
 from quantools.export import (
@@ -227,14 +226,29 @@ def _read_vocab_size(model_dir: Path) -> int:
     return 256
 
 
-def _encode_texts_to_tokens(texts: list[str], model_dir: Path, vocab_size: int, seq_len: int) -> torch.Tensor:
-    if not texts:
-        raise ValueError("Calibration text dataset produced 0 samples")
+def _load_optional_tokenizer(model_dir: Path) -> Any | None:
     tok_files = ("tokenizer.json", "tokenizer_config.json", "vocab.json")
     if any((model_dir / fname).is_file() for fname in tok_files):
         try:
             transformers = importlib.import_module("transformers")
-            tok = transformers.AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
+            return transformers.AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
+        except Exception:
+            return None
+    return None
+
+
+def _encode_texts_to_tokens(
+    texts: list[str],
+    model_dir: Path,
+    vocab_size: int,
+    seq_len: int,
+    tokenizer: Any | None = None,
+) -> torch.Tensor:
+    if not texts:
+        raise ValueError("Calibration text dataset produced 0 samples")
+    tok = tokenizer if tokenizer is not None else _load_optional_tokenizer(model_dir)
+    if tok is not None:
+        try:
             enc = tok(texts, return_tensors="pt", padding=True, truncation=True, max_length=max(seq_len, 64))
             return enc["input_ids"].to(torch.long).remainder(vocab_size)
         except Exception:
@@ -254,8 +268,12 @@ def _encode_texts_to_tokens(texts: list[str], model_dir: Path, vocab_size: int, 
 
 
 def _records_to_tokens(records: list[Any], model_dir: Path, vocab_size: int, seq_len: int) -> torch.Tensor:
+    from quantools.data.calibration import render_record
+
     id_rows: list[list[int]] = []
     texts: list[str] = []
+    tok: Any | None = None
+    tok_loaded = False
     for item in records:
         if isinstance(item, str):
             texts.append(item)
@@ -265,6 +283,13 @@ def _records_to_tokens(records: list[Any], model_dir: Path, vocab_size: int, seq
                 if len(seq) < seq_len:
                     seq = seq + [0] * (seq_len - len(seq))
                 id_rows.append(seq)
+            elif any(k in item for k in ("messages", "conversations")):
+                if not tok_loaded:
+                    tok = _load_optional_tokenizer(model_dir)
+                    tok_loaded = True
+                rendered = render_record(item, tok)
+                if rendered:
+                    texts.append(rendered)
             else:
                 for k in ("text", "prompt", "content", "instruction"):
                     if k in item and isinstance(item[k], str):
@@ -273,11 +298,11 @@ def _records_to_tokens(records: list[Any], model_dir: Path, vocab_size: int, seq
     if id_rows and not texts:
         return torch.tensor(id_rows, dtype=torch.long)
     if texts and not id_rows:
-        return _encode_texts_to_tokens(texts, model_dir, vocab_size, seq_len)
+        return _encode_texts_to_tokens(texts, model_dir, vocab_size, seq_len, tokenizer=tok)
     if id_rows and texts:
-        t_ids = _encode_texts_to_tokens(texts, model_dir, vocab_size, seq_len)
+        t_ids = _encode_texts_to_tokens(texts, model_dir, vocab_size, seq_len, tokenizer=tok)
         return torch.cat((torch.tensor(id_rows, dtype=torch.long), t_ids), dim=0)
-    raise ValueError("Calibration records must contain 'input_ids' or text fields ('text'/'prompt'/'content')")
+    raise ValueError("Calibration records must contain 'input_ids', 'messages', or text fields ('text'/'prompt'/'content')")
 
 
 def load_calibration_tokens(
@@ -1476,6 +1501,8 @@ def _run_diagnose_pipeline(
         _save_decisions(out_dir, decisions)
         comments = build_recipe_comments(decisions)
         save_recipe(adaptive_recipe, out_dir / "recipe.yaml", comments=comments)
+        from quantools.diagnostics.visualizer import render_diagnostic_charts
+
         render_diagnostic_charts(report, decisions, out_dir, profiler_summary=profiler.summary())
 
     if dist_ctx.is_distributed and dist_ctx.world_size > 1:
@@ -1592,6 +1619,8 @@ def _run_feedback_step(
     if dist_ctx.rank == 0:
         prof_path = run_dir / "profiler.json"
         prof_summary = json.loads(prof_path.read_text(encoding="utf-8")) if prof_path.is_file() else None
+        from quantools.diagnostics.visualizer import render_diagnostic_charts
+
         render_diagnostic_charts(
             report,
             merged_decisions,

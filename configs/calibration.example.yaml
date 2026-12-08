@@ -1,0 +1,26 @@
+# Example YAML configuration for `python -m quantools.data.calibration --config configs/calibration.example.yaml`
+# Replace paths with your local model checkpoint and desired output prefix.
+
+model_path: /path/to/your/model
+out_prefix: ./runs/calib/chat_agent_mix_512x1024
+
+samples: 512
+seq_len: 1024
+min_tokens: 256
+seed: 42
+
+# Optional: regenerate assistant turns with the target BF16 model to match its native output distribution.
+self_calibrate: false
+self_calib_max_new_tokens: 512
+
+# Optional: omit `sources` to use the built-in 5-domain DEFAULT_CHAT_AGENT_SOURCES recipe.
+# sources:
+#   - domain: math_reasoning
+#     repo: open-thoughts/OpenThoughts3-1.2M
+#     config: default
+#     split: train
+#     quota: 128
+#     offset: 400000
+#     fetch_factor: 1.5
+#     filter_field: domain
+#     filter_value: math
