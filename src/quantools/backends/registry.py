@@ -7,6 +7,7 @@ import torch
 
 from quantools.backends.auto_round import AutoRoundBackend
 from quantools.backends.llm_compressor import LLMCompressorBackend
+from quantools.backends.native_gptq import NativeGPTQBackend
 from quantools.backends.native_rtn import NativeRTNBackend
 from quantools.schema.recipe import QuantScheme, ResolvedModuleConfig
 from quantools.schema.types import ActivationBatch, DistContext, LayerUnit, QuantizedUnitResult
@@ -37,6 +38,7 @@ class BackendRegistry:
         self._backends: dict[str, BackendEntry] = {}
         if register_defaults:
             self.register("native_rtn", NativeRTNBackend)
+            self.register("native_gptq", NativeGPTQBackend)
             self.register("llm_compressor", LLMCompressorBackend)
             self.register("auto_round", AutoRoundBackend)
 
